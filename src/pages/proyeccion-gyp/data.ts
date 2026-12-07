@@ -25,6 +25,7 @@ import type {
   NivelRegla,
 } from './engine';
 import { PAIS } from './engine';
+import { normalizarCondicion, type CondicionRegla } from './condicion';
 import type { FilaHistoricoCuenta, FilaDimCuenta } from './capas';
 import type { LineaPresupuesto } from './presupuesto';
 import {
@@ -80,6 +81,8 @@ export interface ReglaBase {
   nivel?: NivelRegla;
   /** Borrado lógico guardado en la base (CP-31). */
   eliminada?: boolean;
+  /** Regla condicional: si no se cumple, se aplica `condicion.sino` (condicion.ts). */
+  condicion?: CondicionRegla | null;
 }
 
 /**
@@ -158,6 +161,7 @@ export function ensamblarReglas(
       causado: r.causado,
       escenarios: r.escenarios,
       nivel: r.nivel,
+      condicion: r.condicion ?? null,
       combinada: r.combinada,
       cc: r.cc,
       cuenta: r.cuenta,
@@ -191,6 +195,8 @@ interface RowRegla {
   causado?: Causado; escenarios?: EscenarioRegla; nivel?: NivelRegla; eliminada?: boolean;
   /** C9 · Fórmula propia asignada a la regla (`proyeccion_formula.id`). */
   formula_id?: number | null;
+  /** Regla condicional (jsonb). Ausente si la migración del 24-nov no se aplicó. */
+  condicion?: unknown;
 }
 interface RowHistorico {
   periodo: string; empresa: string; concepto: string; monto_usd: number; es_venta: boolean;
@@ -288,6 +294,7 @@ export async function cargarDesdeSupabase(
       causado: row.causado,
       escenarios: row.escenarios,
       nivel: row.nivel,
+      condicion: normalizarCondicion(row.condicion),
       eliminada: row.eliminada ?? false,
       // C9 · Si la regla tiene fórmula asignada, su método ES esa fórmula.
       // Antes `formula_id` se guardaba y no lo leía nadie.
@@ -913,6 +920,8 @@ export interface CambiosRegla {
   n?: number | null;
   destino?: unknown;
   formula_id?: number | null;
+  /** Regla condicional; `null` la quita. Requiere la columna del 24-nov-2026. */
+  condicion?: CondicionRegla | null;
   activa?: boolean;
   /** Cuenta de destino de la regla (Combinada = cuenta-centro-empresa). */
   combinada?: string;
@@ -1240,6 +1249,7 @@ export interface NuevaRegla {
   n?: number | null;
   destino?: unknown;
   formula_id?: number | null;
+  condicion?: CondicionRegla | null;
 }
 
 /** Resultado de crear una fila nueva (regla o fórmula): id asignado o error. */
@@ -1286,6 +1296,9 @@ export async function crearRegla(regla: NuevaRegla): Promise<ResultadoCreacion> 
     n: regla.n ?? null,
     destino: regla.destino ?? null,
     formula_id: regla.formula_id ?? null,
+    // Solo viaja si la regla nace condicional: así crear reglas sigue
+    // funcionando en una base donde la columna todavía no existe.
+    ...(regla.condicion && { condicion: regla.condicion }),
     activa: true,
     eliminada: false,
     rev: 0,

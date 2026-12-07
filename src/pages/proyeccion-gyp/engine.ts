@@ -28,6 +28,9 @@
  */
 
 import { llevarACausado, CAUSADO_DEFAULT } from './causado';
+import { resolverCondiciones, type CondicionRegla, type DecisionCondicion } from './condicion';
+import { prom, mediana, ultimo, sumaN } from './serie';
+export { prom, mediana, ultimo, sumaN };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tipos v1 (se conservan — la interfaz y data.ts dependen de ellos)
@@ -161,6 +164,13 @@ export interface Regla {
    * el motor mientras todas las reglas sigan en 'concepto'.
    */
   nivel?: NivelRegla;
+  /**
+   * Regla condicional (24-nov-2026): si la condición se cumple queda esta regla
+   * tal cual (regla 1); si no, se aplica `condicion.sino` (regla 2). La resuelve
+   * `calcularEscenarios` ANTES de calcular (ver condicion.ts); `calcular()` por
+   * sí solo no la lee. Sin condición, nada cambia.
+   */
+  condicion?: CondicionRegla | null;
 }
 
 /**
@@ -373,42 +383,6 @@ export const PAIS: Record<string, string> = {
 // ─────────────────────────────────────────────────────────────────────────────
 // Utilidades
 // ─────────────────────────────────────────────────────────────────────────────
-
-/** Deja en la serie solo los meses CON registro (ni null ni NaN). Trampa 2. */
-function conRegistro(serie: number[]): number[] {
-  return serie.filter((x) => x !== null && x !== undefined && !Number.isNaN(x));
-}
-
-/**
- * Promedio de los últimos n meses de una serie, contando SOLO los meses con
- * registro. Un mes sin movimiento (null) no cuenta como cero (trampa 2).
- */
-export function prom(serie: number[], n: number): number {
-  const a = conRegistro(serie.slice(-n));
-  return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
-}
-
-/**
- * Mediana de los últimos n meses de una serie, solo meses con registro (§D).
- * Con cantidad par promedia los dos centrales. Sin registros → 0.
- */
-export function mediana(serie: number[], n: number): number {
-  const a = conRegistro(serie.slice(-n)).sort((x, y) => x - y);
-  if (!a.length) return 0;
-  const m = Math.floor(a.length / 2);
-  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
-}
-
-/** Último mes CON registro de la serie (§D: `m_ultimo`). Sin registros → 0. */
-export function ultimo(serie: number[]): number {
-  const a = conRegistro(serie);
-  return a.length ? a[a.length - 1] : 0;
-}
-
-/** Suma de los últimos n meses con registro (base para `ratio_venta`). */
-export function sumaN(serie: number[], n: number): number {
-  return conRegistro(serie.slice(-n)).reduce((x, y) => x + y, 0);
-}
 
 /**
  * Fórmula de venta del §B (`m_venta`). Replica AL CÉNTIMO la especificación de
@@ -689,6 +663,11 @@ export interface CalcularOpts {
 export interface ResultadoEscenarios {
   proyeccion: ResultadoCalculo;
   causado: ResultadoCalculo;
+  /**
+   * Qué rama tomó cada regla condicional, en el orden de `reglas`; `null` en
+   * las que no son condicionales. Solo para mostrar y explicar.
+   */
+  condiciones?: (DecisionCondicion | null)[];
 }
 
 /**
@@ -859,12 +838,31 @@ export function calcular({
  * `proyeccion` es idéntico al de `calcular()` sin `escenario` (retrocompat), y
  * `causado` cambia la base de venta al acumulado real al corte aplicando el §E.
  *
+ * Reglas condicionales (24-nov-2026): si alguna regla trae `condicion`, primero
+ * se corren los dos escenarios con todas en su regla 1, cada condicional decide
+ * su rama con esos montos, y recién ahí se corren los escenarios definitivos.
+ * La rama elegida vale para LOS DOS escenarios (ver condicion.ts), salvo en las
+ * condiciones «solo en el causado» (`aplica: 'causado'`, 3-dic-2026): ahí el
+ * proyectado corre con la regla 1. Sin reglas condicionales es exactamente lo de
+ * antes: dos llamadas a `calcular()`.
+ *
  * _Requirements: 16.1, 16.2_
  */
 export function calcularEscenarios(opts: CalcularOpts): ResultadoEscenarios {
+  const dos = (reglas: Regla[]) => ({
+    proyeccion: calcular({ ...opts, reglas, escenario: 'PROYECCION' }),
+    causado: calcular({ ...opts, reglas, escenario: 'CAUSADO' }),
+  });
+  const { reglasProyeccion, reglasCausado, decisiones } = resolverCondiciones(opts.reglas, (r1) => {
+    const p1 = dos(r1);
+    // La venta por empresa del proyectado: la condición «venta proyectada de la
+    // empresa» mira este mismo número (el de los «% de la venta»).
+    return { proyeccion: p1.proyeccion.val, causado: p1.causado.val, ventaProyeccion: p1.proyeccion.venta };
+  });
   return {
-    proyeccion: calcular({ ...opts, escenario: 'PROYECCION' }),
-    causado: calcular({ ...opts, escenario: 'CAUSADO' }),
+    proyeccion: calcular({ ...opts, reglas: reglasProyeccion, escenario: 'PROYECCION' }),
+    causado: calcular({ ...opts, reglas: reglasCausado, escenario: 'CAUSADO' }),
+    condiciones: decisiones,
   };
 }
 

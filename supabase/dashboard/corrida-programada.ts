@@ -39,6 +39,383 @@ function llevarACausado(resultadoProyectado, modo, params, opts = {}) {
 	}
 }
 //#endregion
+//#region src/pages/proyeccion-gyp/serie.ts
+/**
+* Operaciones sobre la serie mensual de una cuenta (solo meses CON registro).
+*
+* Viven aqui, y no en engine.ts, para que condicion.ts las use SIN importar el
+* motor (engine.ts importa condicion.ts: seria una dependencia circular). Asi la
+* condicion «promedio de N meses» calcula EXACTAMENTE lo mismo que el metodo
+* «promedio». engine.ts las reexporta: quien las importaba de alli no cambia.
+*/
+/** Deja en la serie solo los meses CON registro (ni null ni NaN). Trampa 2. */
+function conRegistro(serie) {
+	return serie.filter((x) => x !== null && x !== void 0 && !Number.isNaN(x));
+}
+/**
+* Promedio de los últimos n meses de una serie, contando SOLO los meses con
+* registro. Un mes sin movimiento (null) no cuenta como cero (trampa 2).
+*/
+function prom(serie, n) {
+	const a = conRegistro(serie.slice(-n));
+	return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+}
+/**
+* Mediana de los últimos n meses de una serie, solo meses con registro (§D).
+* Con cantidad par promedia los dos centrales. Sin registros → 0.
+*/
+function mediana(serie, n) {
+	const a = conRegistro(serie.slice(-n)).sort((x, y) => x - y);
+	if (!a.length) return 0;
+	const m = Math.floor(a.length / 2);
+	return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+/** Último mes CON registro de la serie (§D: `m_ultimo`). Sin registros → 0. */
+function ultimo(serie) {
+	const a = conRegistro(serie);
+	return a.length ? a[a.length - 1] : 0;
+}
+/** Suma de los últimos n meses con registro (base para `ratio_venta`). */
+function sumaN(serie, n) {
+	return conRegistro(serie.slice(-n)).reduce((x, y) => x + y, 0);
+}
+const SUJETOS = [
+	{
+		id: "acumulado",
+		label: "El real al corte",
+		grupo: "cuenta"
+	},
+	{
+		id: "proyectado",
+		label: "El proyectado de la forma de arriba",
+		grupo: "cuenta"
+	},
+	{
+		id: "causado",
+		label: "El causado de la forma de arriba",
+		grupo: "cuenta"
+	},
+	{
+		id: "promedio",
+		label: "El promedio de los últimos meses",
+		grupo: "cuenta"
+	},
+	{
+		id: "ultimo",
+		label: "El mes pasado",
+		grupo: "cuenta"
+	},
+	{
+		id: "presupuesto",
+		label: "El presupuesto del mes",
+		grupo: "cuenta"
+	},
+	{
+		id: "venta_acumulada",
+		label: "La venta de la empresa al corte",
+		grupo: "empresa"
+	},
+	{
+		id: "venta_proyectada",
+		label: "La venta proyectada de la empresa",
+		grupo: "empresa"
+	}
+];
+/** El monto crudo (con signo) de un sujeto. */
+function montoDeSujeto(sujeto, meses, m) {
+	switch (sujeto) {
+		case "acumulado": return m.acumulado ?? 0;
+		case "proyectado": return m.proyectado ?? 0;
+		case "causado": return m.causado ?? 0;
+		case "promedio": return prom(m.serie ?? [], meses && meses >= 1 ? meses : 3);
+		case "ultimo": return ultimo(m.serie ?? []);
+		case "presupuesto": return m.presupuesto ?? 0;
+		case "venta_acumulada": return m.ventaAcumulada ?? 0;
+		case "venta_proyectada": return m.ventaProyectada ?? 0;
+		default: return 0;
+	}
+}
+/**
+* Venta de cada empresa al corte: Σ acumulado de sus reglas de Ventas. El mismo
+* criterio con el que el motor arma la venta (`concepto === 'Ventas'`): dos
+* reglas de Ventas de una empresa se SUMAN. Lo usan el motor y la pantalla.
+*/
+function ventaAcumuladaPorEmpresa(reglas) {
+	const out = {};
+	for (const r of reglas) if (r.concepto === "Ventas") out[r.empresa] = (out[r.empresa] ?? 0) + (r.acum ?? 0);
+	return out;
+}
+const OPERADORES = [
+	{
+		id: ">",
+		label: "es mayor que"
+	},
+	{
+		id: ">=",
+		label: "es mayor o igual que"
+	},
+	{
+		id: "<",
+		label: "es menor que"
+	},
+	{
+		id: "<=",
+		label: "es menor o igual que"
+	},
+	{
+		id: "=",
+		label: "es igual a"
+	},
+	{
+		id: "!=",
+		label: "es distinto de"
+	},
+	{
+		id: "entre",
+		label: "está entre"
+	},
+	{
+		id: "fuera",
+		label: "está fuera de"
+	}
+];
+/** Tolerancia de «igual»: medio céntimo, el mismo umbral que usa la pantalla. */
+const TOLERANCIA = .005;
+const esNumero = (x) => typeof x === "number" && Number.isFinite(x);
+/** ¿El operador usa un segundo límite? */
+const usaDosLimites = (op) => op === "entre" || op === "fuera";
+/** El monto que mira una comparación, ya con `absoluto` aplicado. */
+function montoComparado(c, montos) {
+	const crudo = montoDeSujeto(c.sujeto, c.meses, montos);
+	return c.absoluto ? Math.abs(crudo) : crudo;
+}
+/** ¿La comparación usa «otro monto» como límite? Solo con operadores de un límite. */
+const comparaContraMonto = (c) => !!c.contra && !usaDosLimites(c.operador);
+/**
+* El límite de una comparación: `valor`, o `factor × monto(contra)` si compara
+* contra otro monto. `absoluto` se aplica también a ese monto (los dos lados).
+*/
+function umbralComparado(c, montos) {
+	if (!comparaContraMonto(c)) return c.valor;
+	const k = c.contra;
+	const crudo = montoDeSujeto(k.sujeto, k.meses, montos);
+	return (Number.isFinite(k.factor) ? k.factor : 1) * (c.absoluto ? Math.abs(crudo) : crudo);
+}
+/**
+* ¿Se cumple la comparación con estos montos? Pura.
+*
+* `entre` y `fuera` aceptan los límites en cualquier orden: escribir «entre
+* 5.000 y 1.000» significa lo mismo que «entre 1.000 y 5.000».
+*/
+function cumpleCondicion(c, montos) {
+	const x = montoComparado(c, montos);
+	const a = umbralComparado(c, montos);
+	switch (c.operador) {
+		case ">": return x > a;
+		case ">=": return x >= a - TOLERANCIA;
+		case "<": return x < a;
+		case "<=": return x <= a + TOLERANCIA;
+		case "=": return Math.abs(x - a) < TOLERANCIA;
+		case "!=": return Math.abs(x - a) >= TOLERANCIA;
+		case "entre":
+		case "fuera": {
+			const b = esNumero(c.valor2) ? c.valor2 : a;
+			const lo = Math.min(a, b);
+			const hi = Math.max(a, b);
+			const dentro = x >= lo - TOLERANCIA && x <= hi + TOLERANCIA;
+			return c.operador === "entre" ? dentro : !dentro;
+		}
+		default: return true;
+	}
+}
+/**
+* Qué regla le toca con estos montos: la primera cuya condición se cumpla, en
+* orden (1, luego cada una de `ademas`), o la última si no se cumple ninguna.
+*/
+function elegirRama(c, montos) {
+	const escalones = [c, ...c.ademas ?? []];
+	const decision = (e, rama, cumple) => ({
+		rama,
+		cumple,
+		monto: montoComparado(e, montos),
+		...comparaContraMonto(e) && { umbral: umbralComparado(e, montos) }
+	});
+	for (let k = 0; k < escalones.length; k++) if (cumpleCondicion(escalones[k], montos)) return decision(escalones[k], k + 1, true);
+	return decision(c, escalones.length + 1, false);
+}
+/** Lee una comparación de un objeto cualquiera; `null` si no tiene la forma. */
+const leerNumero = (x) => {
+	const v = typeof x === "string" ? parseFloat(x) : x;
+	return esNumero(v) ? v : null;
+};
+/** Meses válidos (entero ≥ 1) o `null`. */
+const leerMeses = (x) => {
+	const v = leerNumero(x);
+	return v != null && v >= 1 ? Math.round(v) : null;
+};
+const esSujeto = (x) => SUJETOS.some((s) => s.id === x);
+/** Lee `contra`; `null` si no viene o no tiene la forma. */
+function leerContra(x) {
+	if (!x || typeof x !== "object") return null;
+	const s = x;
+	if (!esSujeto(s.sujeto)) return null;
+	const factor = leerNumero(s.factor);
+	return {
+		sujeto: s.sujeto,
+		meses: leerMeses(s.meses),
+		factor: factor ?? 1
+	};
+}
+/**
+* Lee una comparación de un objeto cualquiera; `null` si no tiene la forma.
+* Una condición guardada antes del 2-dic (sin `meses` ni `contra`) se lee igual.
+*/
+function leerComparacion(o) {
+	const sujeto = o.sujeto;
+	const operador = o.operador;
+	if (!esSujeto(sujeto)) return null;
+	if (!OPERADORES.some((s) => s.id === operador)) return null;
+	const contra = leerContra(o.contra);
+	const valor = leerNumero(o.valor) ?? (contra ? 0 : null);
+	if (valor == null) return null;
+	return {
+		sujeto,
+		...sujeto === "promedio" && { meses: leerMeses(o.meses) ?? 3 },
+		operador,
+		valor,
+		valor2: leerNumero(o.valor2),
+		absoluto: o.absoluto === true,
+		...contra && { contra }
+	};
+}
+/** Lee una regla alternativa; `null` si no trae método. */
+function leerAlternativa(x) {
+	if (!x || typeof x !== "object") return null;
+	const s = x;
+	if (typeof s.metodo !== "string" || !s.metodo) return null;
+	return {
+		metodo: s.metodo,
+		valor: esNumero(s.valor) ? s.valor : null,
+		n: esNumero(s.n) ? s.n : null,
+		...typeof s.causado === "string" && { causado: s.causado }
+	};
+}
+/**
+* Lee una condición que viene de la base (jsonb) o de cualquier lado.
+* Devuelve `null` si no tiene la forma esperada: el motor la trata como «sin
+* condición». Si UN escalón de la cascada está roto se descarta la condición
+* entera: aplicar una cascada a la que le falta un escalón daría una regla
+* distinta de la que se armó, y en silencio. La pantalla no deja guardar una
+* condición inválida (ver {@link validarCondicion}), así que esto solo filtra
+* datos rotos a mano.
+*/
+function normalizarCondicion(x) {
+	if (!x || typeof x !== "object") return null;
+	const o = x;
+	const principal = leerComparacion(o);
+	const sino = leerAlternativa(o.sino);
+	if (!principal || !sino) return null;
+	const ademas = [];
+	if (o.ademas != null) {
+		if (!Array.isArray(o.ademas)) return null;
+		for (const e of o.ademas) {
+			if (!e || typeof e !== "object") return null;
+			const comp = leerComparacion(e);
+			const regla = leerAlternativa(e.regla);
+			if (!comp || !regla) return null;
+			ademas.push({
+				...comp,
+				regla
+			});
+		}
+	}
+	const soloCausado = o.aplica === "causado";
+	return {
+		...principal,
+		...ademas.length > 0 && { ademas },
+		sino,
+		...soloCausado && { aplica: "causado" }
+	};
+}
+/** ¿La condición se aplica solo en el causado? */
+const esSoloCausado = (c) => c?.aplica === "causado";
+/** La regla alternativa de la rama `rama` (2…N); `null` para la 1. */
+function alternativaDeRama(c, rama) {
+	if (rama <= 1) return null;
+	const ademas = c.ademas ?? [];
+	return rama - 2 < ademas.length ? ademas[rama - 2].regla : c.sino;
+}
+/** La regla con la rama elegida aplicada, y sin condición (ya se resolvió). */
+function aplicarRama(r, rama) {
+	const { condicion, ...resto } = r;
+	const s = condicion ? alternativaDeRama(condicion, rama) : null;
+	if (!s) return resto;
+	if (s.metodo === "igual_regla1") return {
+		...resto,
+		causado: s.causado ?? r.causado
+	};
+	return {
+		...resto,
+		metodo: s.metodo,
+		valor: s.valor,
+		n: s.n,
+		causado: s.causado ?? r.causado
+	};
+}
+/**
+* Decide la rama de cada regla condicional (pasos 1 y 2 de la cabecera).
+*
+* `calcularRegla1` corre los dos escenarios sobre las reglas que se le pasan y
+* devuelve el monto por regla de cada uno. Se inyecta para que este módulo no
+* dependa del motor (engine.ts ya importa este módulo) y para poder probarlo
+* con números a mano.
+*
+* Sin reglas condicionales no llama a `calcularRegla1`: cero costo extra.
+*/
+function resolverCondiciones(reglas, calcularRegla1) {
+	if (!reglas.some((r) => r.condicion)) return {
+		reglas,
+		reglasProyeccion: reglas,
+		reglasCausado: reglas,
+		decisiones: reglas.map(() => null)
+	};
+	const pasada1 = calcularRegla1(reglas.map((r) => aplicarRama(r, 1)));
+	const ventaAcum = ventaAcumuladaPorEmpresa(reglas);
+	const decisiones = reglas.map((r, i) => {
+		const c = r.condicion;
+		if (!c) return null;
+		const d = elegirRama(c, {
+			acumulado: r.acum ?? 0,
+			proyectado: pasada1.proyeccion[i] ?? 0,
+			causado: pasada1.causado[i] ?? 0,
+			serie: r.serie ?? [],
+			presupuesto: r.presupuesto ?? 0,
+			ventaAcumulada: ventaAcum[r.empresa] ?? 0,
+			ventaProyectada: pasada1.ventaProyeccion?.[r.empresa] ?? 0
+		});
+		return esSoloCausado(c) ? {
+			...d,
+			soloCausado: true
+		} : d;
+	});
+	const reglasCausado = reglas.map((r, i) => aplicarRama(r, ramaEnEscenario(decisiones[i], "CAUSADO")));
+	return {
+		reglas: reglasCausado,
+		reglasProyeccion: reglas.map((r, i) => aplicarRama(r, ramaEnEscenario(decisiones[i], "PROYECCION"))),
+		reglasCausado,
+		decisiones
+	};
+}
+/**
+* La rama que vale en un escenario: la decidida, salvo en el PROYECTADO de una
+* condición «solo en el causado», que va siempre con la regla 1.
+*/
+function ramaEnEscenario(d, escenario) {
+	if (!d) return 1;
+	if (d.soloCausado && escenario === "PROYECCION") return 1;
+	return d.rama;
+}
+//#endregion
 //#region src/pages/proyeccion-gyp/engine.ts
 /**
 * Motor de cálculo de la Proyección del GyP Mayoreo — v2.
@@ -77,37 +454,6 @@ const PAIS = {
 	Cofersa: "Costa Rica",
 	Mundial: "Colombia"
 };
-/** Deja en la serie solo los meses CON registro (ni null ni NaN). Trampa 2. */
-function conRegistro(serie) {
-	return serie.filter((x) => x !== null && x !== void 0 && !Number.isNaN(x));
-}
-/**
-* Promedio de los últimos n meses de una serie, contando SOLO los meses con
-* registro. Un mes sin movimiento (null) no cuenta como cero (trampa 2).
-*/
-function prom(serie, n) {
-	const a = conRegistro(serie.slice(-n));
-	return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
-}
-/**
-* Mediana de los últimos n meses de una serie, solo meses con registro (§D).
-* Con cantidad par promedia los dos centrales. Sin registros → 0.
-*/
-function mediana(serie, n) {
-	const a = conRegistro(serie.slice(-n)).sort((x, y) => x - y);
-	if (!a.length) return 0;
-	const m = Math.floor(a.length / 2);
-	return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
-}
-/** Último mes CON registro de la serie (§D: `m_ultimo`). Sin registros → 0. */
-function ultimo(serie) {
-	const a = conRegistro(serie);
-	return a.length ? a[a.length - 1] : 0;
-}
-/** Suma de los últimos n meses con registro (base para `ratio_venta`). */
-function sumaN(serie, n) {
-	return conRegistro(serie.slice(-n)).reduce((x, y) => x + y, 0);
-}
 /**
 * Fórmula de venta del §B (`m_venta`). Replica AL CÉNTIMO la especificación de
 * referencia; no cambiar sin volver a correr el oráculo de los 190 casos.
@@ -376,18 +722,49 @@ function calcular({ reglas: R, metodos: M, params, empresas, gn, escenario = "PR
 * `proyeccion` es idéntico al de `calcular()` sin `escenario` (retrocompat), y
 * `causado` cambia la base de venta al acumulado real al corte aplicando el §E.
 *
+* Reglas condicionales (24-nov-2026): si alguna regla trae `condicion`, primero
+* se corren los dos escenarios con todas en su regla 1, cada condicional decide
+* su rama con esos montos, y recién ahí se corren los escenarios definitivos.
+* La rama elegida vale para LOS DOS escenarios (ver condicion.ts), salvo en las
+* condiciones «solo en el causado» (`aplica: 'causado'`, 3-dic-2026): ahí el
+* proyectado corre con la regla 1. Sin reglas condicionales es exactamente lo de
+* antes: dos llamadas a `calcular()`.
+*
 * _Requirements: 16.1, 16.2_
 */
 function calcularEscenarios(opts) {
-	return {
+	const dos = (reglas) => ({
 		proyeccion: calcular({
 			...opts,
+			reglas,
 			escenario: "PROYECCION"
 		}),
 		causado: calcular({
 			...opts,
+			reglas,
 			escenario: "CAUSADO"
 		})
+	});
+	const { reglasProyeccion, reglasCausado, decisiones } = resolverCondiciones(opts.reglas, (r1) => {
+		const p1 = dos(r1);
+		return {
+			proyeccion: p1.proyeccion.val,
+			causado: p1.causado.val,
+			ventaProyeccion: p1.proyeccion.venta
+		};
+	});
+	return {
+		proyeccion: calcular({
+			...opts,
+			reglas: reglasProyeccion,
+			escenario: "PROYECCION"
+		}),
+		causado: calcular({
+			...opts,
+			reglas: reglasCausado,
+			escenario: "CAUSADO"
+		}),
+		condiciones: decisiones
 	};
 }
 //#endregion
@@ -711,6 +1088,7 @@ async function cargarInsumos(db, periodo, gn = 9) {
 			causado: r.causado,
 			escenarios: r.escenarios,
 			nivel: r.nivel,
+			condicion: normalizarCondicion(r.condicion),
 			combinada: r.combinada,
 			cc: r.centro_costo,
 			cuenta: r.cuenta_contable,

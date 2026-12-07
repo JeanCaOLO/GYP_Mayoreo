@@ -1,4 +1,5 @@
 import { etiquetaConcepto } from '../seed';
+import { useToast } from '@/contexts/ToastContext';
 import { Fragment, useMemo, useState } from 'react';
 import {
   type Causado,
@@ -8,11 +9,30 @@ import {
   type Regla,
 } from '../engine';
 import type { ReglaBase } from '../data';
+import {
+  alternativaDeRama,
+  aplicarRama,
+  comparacionDeRama,
+  describirCondicion,
+  esSoloCausado,
+  fraseCondicion,
+  metodoDeRama,
+  NOMBRE_CAUSADO,
+  numeroDeRamas,
+  ramaEnEscenario,
+  type CondicionRegla,
+  type DecisionCondicion,
+} from '../condicion';
 import type { FilaHistoricoCuenta } from '../capas';
 import { trazaRegla, type Traza } from './traza';
 import { fmt } from './formato';
 import PanelRegla, { type SimulacionRegla } from './PanelRegla';
 import PanelAgregarRegla from './PanelAgregarRegla';
+import {
+  COLUMNAS_REGLAS,
+  filasDeReglas,
+  nombreArchivoReglas,
+} from './exportarReglas';
 import {
   BLOQUES_PL,
   bloqueDeRegla,
@@ -52,6 +72,8 @@ export interface Override {
   cuenta?: string;
   cc?: string;
   combinada?: string;
+  /** Regla condicional; `null` = quitarle la condición. */
+  condicion?: CondicionRegla | null;
   borrada?: boolean;
 }
 
@@ -88,6 +110,8 @@ export interface PestanaReglasProps {
   val: number[];
   /** Monto USD causado por regla, en el orden de `reglas`. */
   valCausado: number[];
+  /** Rama que tomó cada regla condicional, en el orden de `reglas` (null = no es condicional). */
+  condiciones?: (DecisionCondicion | null)[];
   /** Semi Neto por empresa (proyectado y causado) para «Así quedaría». */
   semiNeto: Record<string, { proy: number; caus: number }>;
   /** Reglas eliminadas (borrado lógico) para el pie con restaurar (CP-31). */
@@ -126,6 +150,7 @@ export default function PestanaReglas({
   series,
   val,
   valCausado,
+  condiciones,
   semiNeto,
   eliminadas,
   cuentasFueraCatalogo,
@@ -143,6 +168,49 @@ export default function PestanaReglas({
   const [panelKey, setPanelKey] = useState<string | null>(null);
   const [agregar, setAgregar] = useState(false);
   const [validacionesAbiertas, setValidacionesAbiertas] = useState(false);
+  const { addToast } = useToast();
+
+  /**
+   * Exporta a Excel las reglas ya creadas, respetando el filtro de empresa de
+   * la barra: lo que se descarga es lo que se esta viendo. Que salga filtrado
+   * queda en el nombre del archivo, para que nadie confunda un export parcial
+   * con el catalogo completo de reglas.
+   *
+   * Que columnas salen y con que valor se decide en `exportarReglas.ts`, que
+   * tiene pruebas; aca solo se arma el archivo y se descarga.
+   */
+  const descargarReglas = async () => {
+    const filas = filasDeReglas({ reglas, metodos, val, valCausado, condiciones, filtroEmpresa });
+    if (filas.length === 0) {
+      addToast('info', 'No hay reglas que exportar con el filtro actual.');
+      return;
+    }
+    try {
+      const xlsx = await import('xlsx');
+      const ws = xlsx.utils.aoa_to_sheet([COLUMNAS_REGLAS as unknown as string[], ...filas]);
+      ws['!cols'] = COLUMNAS_REGLAS.map((c) => ({ wch: Math.max(12, c.length + 2) }));
+      const wb = xlsx.utils.book_new();
+      xlsx.utils.book_append_sheet(wb, ws, 'Reglas');
+      const wbout = xlsx.write(wb, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([wbout], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = nombreArchivoReglas(filtroEmpresa);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      addToast(
+        'success',
+        `${filas.length} regla${filas.length === 1 ? '' : 's'} exportada${filas.length === 1 ? '' : 's'} a Excel.`,
+      );
+    } catch (err) {
+      addToast('error', 'No se pudo generar el Excel: ' + (err as Error).message);
+    }
+  };
 
   // Índice del monto por clave de regla (para el panel y las validaciones).
   const idxDe = useMemo(() => {
@@ -190,9 +258,29 @@ export default function PestanaReglas({
     if (!onTraza) return;
     const i = idxDe.get(key);
     if (i == null) return;
-    const r = reglas[i];
     const v = escenario === 'CAUSADO' ? valCausado[i] : val[i];
-    onTraza(trazaRegla(r, metodos[r.metodo], undefined, escenario, v));
+    // Regla condicional: la traza explica la rama que se aplicó, no la regla 1.
+    const d = condiciones?.[i];
+    const c = reglas[i].condicion;
+    const rama = ramaEnEscenario(d, escenario);
+    const r = d ? aplicarRama(reglas[i], rama) : reglas[i];
+    const t = trazaRegla(r, metodos[r.metodo], undefined, escenario, v);
+    if (d && c) {
+      const comp = comparacionDeRama(c, d.rama);
+      const decidio = comp
+        ? `Se cumplió «${fraseCondicion(comp)}» (fue ${fmt(d.monto)}): va la regla ${d.rama} de ${numeroDeRamas(c)}`
+        : `No se cumplió ninguna condición (${fraseCondicion(c)}: fue ${fmt(d.monto)}): va la regla ${d.rama}, la última`;
+      t.lineas.unshift({
+        etiqueta: 'Condición',
+        texto:
+          d.soloCausado && escenario === 'PROYECCION'
+            ? `${decidio}. La condición es solo para el causado: el proyectado sigue con la regla 1.`
+            : d.soloCausado
+              ? `${decidio} (solo en el causado).`
+              : decidio,
+      });
+    }
+    onTraza(t);
   };
 
   return (
@@ -221,11 +309,19 @@ export default function PestanaReglas({
           </select>
         </label>
         <button
+          onClick={descargarReglas}
+          title="Descarga las reglas que se estan viendo, con su metodo y sus montos"
+          className="ml-auto rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+        >
+          <i className="ri-file-excel-2-line mr-1" />
+          Exportar a Excel
+        </button>
+        <button
           onClick={() => {
             setAgregar((v) => !v);
             setPanelKey(null);
           }}
-          className="ml-auto rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700"
+          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700"
         >
           + Agregar regla
         </button>
@@ -330,6 +426,7 @@ export default function PestanaReglas({
                   metodos={metodos}
                   val={val}
                   valCausado={valCausado}
+                  condiciones={condiciones}
                   cuentasPropiasPorConcepto={cuentasPropiasPorConcepto}
                   panelKey={panelKey}
                   onAbrir={(key) => {
@@ -374,6 +471,7 @@ export default function PestanaReglas({
                           cuenta: undefined,
                           cc: undefined,
                           combinada: undefined,
+                          condicion: undefined,
                         });
                         setPanelKey(null);
                       }}
@@ -430,6 +528,7 @@ function BloqueTabla({
   metodos,
   val,
   valCausado,
+  condiciones,
   panelKey,
   onAbrir,
   onAbrirTraza,
@@ -441,6 +540,7 @@ function BloqueTabla({
   metodos: Record<string, Metodo>;
   val: number[];
   valCausado: number[];
+  condiciones?: (DecisionCondicion | null)[];
   cuentasPropiasPorConcepto: Map<string, number>;
   panelKey: string | null;
   onAbrir: (key: string) => void;
@@ -496,7 +596,30 @@ function BloqueTabla({
                       ))}
                     </div>
                   </td>
-                  <td className="px-3 py-2 text-slate-600">{comoSeEstima(r, metodos[r.metodo])}</td>
+                  <td className="px-3 py-2 text-slate-600">
+                    {comoSeEstima(r, metodos[r.metodo])}
+                    {r.condicion && (
+                      <div
+                        className="mt-0.5 text-[11px] text-amber-700"
+                        title={describirCondicion(r.condicion, r.metodo, metodos)}
+                      >
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 font-semibold">
+                          {esSoloCausado(r.condicion) ? 'condicional · solo causado' : 'condicional'}
+                        </span>{' '}
+                        {(() => {
+                          const rama = condiciones?.[i]?.rama ?? 1;
+                          const id = metodoDeRama(r.condicion, rama, r.metodo);
+                          const causa = alternativaDeRama(r.condicion, rama)?.causado;
+                          const extra = causa ? `, causado ${NOMBRE_CAUSADO[causa] ?? causa}` : '';
+                          const texto = `va la regla ${rama} de ${numeroDeRamas(r.condicion)}: ${metodos[id]?.nombre ?? id}${extra}`;
+                          // «Solo en el causado»: esa rama no toca el proyectado de esta fila.
+                          return condiciones?.[i]?.soloCausado && rama > 1
+                            ? `${texto} (en el causado; el proyectado sigue con la regla 1)`
+                            : texto;
+                        })()}
+                      </div>
+                    )}
+                  </td>
                   <td className="px-3 py-2 text-right">
                     <button
                       onClick={(ev) => {

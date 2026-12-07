@@ -63,6 +63,14 @@ Productivo ya tenía reglas editadas: los «29/14/11/9/6 cambios» del documento
 no aplican aquí, pero el estado final es el mismo del documento. La query para
 volver atrás está en el encabezado del archivo.
 
+## 3-dic-2026 · Reglas condicionales «solo en el causado»
+
+Sin migración. Solo hay que volver a pegar `supabase/dashboard/corrida-programada.ts`
+en la Edge Function `corrida-programada` (Dashboard → Edge Functions), junto con el
+despliegue del frontend y **antes** de que Control guarde condiciones nuevas. La
+función vieja no conoce «la misma forma de arriba» (`igual_regla1`): esa cuenta
+saldría en **0** en lo publicado. Detalle en `17-reglas-condicionales-24-nov-2026.md`.
+
 ## Comprobaciones (las hace Claude con la anon key)
 
 - `proyeccion_config` → una fila, `periodo_trabajo = 2026-10`.

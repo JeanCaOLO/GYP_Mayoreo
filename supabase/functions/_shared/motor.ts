@@ -30,6 +30,10 @@ export type {
   CalcularOpts,
 } from '../../../src/pages/proyeccion-gyp/engine.ts';
 
+// Reglas condicionales: la corrida programada lee la condición igual que la
+// pantalla (data.ts), con la misma función.
+export { normalizarCondicion } from '../../../src/pages/proyeccion-gyp/condicion.ts';
+
 // Fuente ÚNICA de la construcción de filas de los dos escenarios: la misma que
 // usa `page.tsx` al publicar a mano. `InsumosPublicacion` se re-exporta como
 // `InsumosMotor` por compatibilidad con `cargarInsumos.ts`.

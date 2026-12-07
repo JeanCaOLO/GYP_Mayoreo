@@ -145,6 +145,30 @@ Respaldos en QA para volver atrás en cualquier momento:
 
 ---
 
+## Paso 6 · Reglas condicionales — 24-nov-2026
+
+Archivo: **`20261124130000_regla_condicional.sql`**
+
+Agrega `proyeccion_regla.condicion` (jsonb, nula) y reemplaza `clonar_reglas`
+para que el mes nuevo arrastre también la condición. No mueve ninguna cifra: todas
+las reglas existentes quedan con `condicion = null`.
+
+```sql
+select column_name, data_type from information_schema.columns
+ where table_name = 'proyeccion_regla' and column_name = 'condicion';
+-- una fila, jsonb
+```
+
+Mientras no se aplique, el aplicativo sigue funcionando igual; lo único que falla
+es **guardar** una regla condicional (avisa con un toast). Después de aplicarla,
+la corrida programada necesita el bundle nuevo: pegar
+`supabase/dashboard/corrida-programada.ts` en el editor de la función.
+
+Detalle en
+[`17-reglas-condicionales-24-nov-2026.md`](../../17-reglas-condicionales-24-nov-2026.md).
+
+---
+
 ## Después de aplicar todo
 
 En el repositorio hay que regenerar el oráculo, porque las cifras cambiaron a

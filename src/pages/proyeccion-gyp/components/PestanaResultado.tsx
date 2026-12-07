@@ -29,6 +29,8 @@ export interface PestanaResultadoProps {
   tot: (k: keyof AgregadoEmpresa) => number;
   /** Reglas de trabajo (para el desglose de la identidad y la traza). */
   reglas: Regla[];
+  /** Reglas del CAUSADO para la traza (difieren en las condiciones «solo en el causado»). */
+  reglasCausado?: Regla[];
   /** Monto USD por regla (proyectado), en el orden de `reglas`. */
   val: number[];
   /** Métodos efectivos, para la traza «¿Por qué este número?». */
@@ -48,6 +50,7 @@ export default function PestanaResultado({
   cifrasValidadas,
   tot,
   reglas,
+  reglasCausado,
   val,
   metodos,
   params,
@@ -86,7 +89,7 @@ export default function PestanaResultado({
     if (!onTraza) return;
     const i = reglas.findIndex((r) => r.empresa === empresa && r.concepto === concepto);
     if (i < 0) return;
-    const r = reglas[i];
+    const r = (escenario === 'CAUSADO' && reglasCausado ? reglasCausado : reglas)[i];
     onTraza(trazaRegla(r, metodos[r.metodo], params[r.empresa], escenario, val[i]));
   };
 

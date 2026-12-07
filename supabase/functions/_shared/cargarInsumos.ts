@@ -21,6 +21,7 @@ import {
   type Regla,
   type Metodo,
   type Parametro,
+  normalizarCondicion,
 } from './motor.ts';
 
 // Filas crudas de las tablas (igual contrato que data.ts).
@@ -37,6 +38,8 @@ interface RowRegla {
   centro_costo: string; cuenta_contable: string; metodo: string; valor: number | null; activa: boolean;
   n?: number | null; nombre?: string | null; detalle?: string | null; causado?: Regla['causado'];
   escenarios?: Regla['escenarios']; nivel?: Regla['nivel']; eliminada?: boolean;
+  /** Regla condicional (jsonb, 24-nov-2026). Ausente si la columna no existe. */
+  condicion?: unknown;
 }
 interface RowHistorico {
   periodo: string; empresa: string; concepto: string; monto_usd: number; es_venta: boolean;
@@ -187,6 +190,9 @@ export async function cargarInsumos(
       causado: r.causado,
       escenarios: r.escenarios,
       nivel: r.nivel,
+      // Igual que data.ts: sin esto la corrida programada calcularía la regla 1
+      // siempre y publicaría otro número que la pantalla.
+      condicion: normalizarCondicion(r.condicion),
       combinada: r.combinada,
       cc: r.centro_costo,
       cuenta: r.cuenta_contable,

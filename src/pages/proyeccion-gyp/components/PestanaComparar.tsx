@@ -20,6 +20,11 @@ import { trazaRegla, type Traza } from './traza';
 export interface PestanaCompararProps {
   empresas: readonly string[];
   reglas: Regla[];
+  /**
+   * Reglas del CAUSADO, mismo orden que `reglas`. Difieren solo en las condiciones
+   * «solo en el causado»; sin ellas la traza del causado usa `reglas`.
+   */
+  reglasCausado?: Regla[];
   /** Monto USD proyectado por regla, en el orden de `reglas`. */
   valProyeccion: number[];
   /** Monto USD causado por regla, en el orden de `reglas`. */
@@ -62,6 +67,7 @@ function proporcion(causado: number, proyectado: number): string {
 export default function PestanaComparar({
   empresas,
   reglas,
+  reglasCausado,
   valProyeccion,
   valCausado,
   presupuesto,
@@ -110,7 +116,7 @@ export default function PestanaComparar({
 
   const abrirTraza = (idx: number, escenario: 'PROYECCION' | 'CAUSADO') => {
     if (!onTraza) return;
-    const r = reglas[idx];
+    const r = (escenario === 'CAUSADO' && reglasCausado ? reglasCausado : reglas)[idx];
     const val = escenario === 'CAUSADO' ? valCausado[idx] : valProyeccion[idx];
     onTraza(trazaRegla(r, metodos[r.metodo], params[r.empresa], escenario, val));
   };
