@@ -3,6 +3,8 @@ import { useToast } from '@/contexts/ToastContext';
 import { useAuth } from '@/contexts/AuthContext';
 import {
   calcularEscenarios,
+  turnoDePasos,
+  type Paso,
   PAIS,
   type Metodo,
   type Regla,
@@ -16,6 +18,7 @@ import {
   fusionarPorCombinada,
 } from './salida';
 import { checklistPublicacion } from './checklist';
+import { resumenVentaSim, aplicarFuenteVenta, type FuenteVentaProyectada } from './ventaSim';
 import { desglosarRentaBrutaTodas } from './components/pruebaContable';
 import { aplicarHistoriaPorCuenta, type HistoriaDeCuenta } from './destino';
 import {
@@ -29,6 +32,8 @@ import {
   cargarFormulasComoMetodos,
   leerMesDeTrabajo,
   guardarMesDeTrabajo,
+  leerFuenteVenta,
+  guardarFuenteVenta,
   guardarParametroMes,
   suscribirCambios,
   ensamblarReglas,
@@ -103,6 +108,11 @@ export default function ProyeccionGypPage() {
   // Estado editable del usuario (equivalente a `est` del prototipo).
   const [gn, setGn] = useState(9);
   const [params, setParams] = useState(() => data.params);
+  // Venta del Proyectado: SIM o Mayor (11-dic-2026). Compartida en proyeccion_config.
+  const [fuenteVenta, setFuenteVenta] = useState<FuenteVentaProyectada>('sim');
+  const [fuenteVentaDisponible, setFuenteVentaDisponible] = useState(false);
+  // Lo que ve el motor: con «Mayor» se quita la venta del SIM y vuelve la fórmula.
+  const paramsMotor = useMemo(() => aplicarFuenteVenta(params, fuenteVenta), [params, fuenteVenta]);
   const [metodosUser, setMetodosUser] = useState<Record<string, Metodo>>({});
   const [metBorrados, setMetBorrados] = useState<string[]>([]);
   const [overrides, setOverrides] = useState<Record<string, Override>>({});
@@ -310,17 +320,24 @@ export default function ProyeccionGypPage() {
       calcularEscenarios({
         reglas,
         metodos,
-        params,
+        params: paramsMotor,
         empresas: EMPRESAS,
         gn,
         diaDelCorte,
         diasDelMes,
       }),
-    [reglas, metodos, params, gn, diaDelCorte, diasDelMes],
+    [reglas, metodos, paramsMotor, gn, diaDelCorte, diasDelMes],
   );
   const { proyeccion, causado } = escenarios;
   const val = proyeccion.val;
   const agg = proyeccion.agg;
+
+  // Venta proyectada del SIM (4-dic-2026): de dónde salió la venta de cada
+  // empresa en el proyectado. Se muestra en la cabecera y avisa al publicar.
+  const ventaSim = useMemo(
+    () => resumenVentaSim(proyeccion.fuenteVenta, params, EMPRESAS, data.corte, fuenteVenta),
+    [proyeccion.fuenteVenta, params, data.corte, fuenteVenta],
+  );
 
   // Reglas condicionales: la regla con la rama que REALMENTE se aplicó. Es lo
   // que deben mostrar las pestañas que explican un número (Resultado, Comparar):
@@ -359,7 +376,7 @@ export default function ProyeccionGypPage() {
       const esc = calcularEscenarios({
         reglas: rs,
         metodos,
-        params,
+        params: paramsMotor,
         empresas: EMPRESAS,
         gn,
         diaDelCorte,
@@ -376,7 +393,7 @@ export default function ProyeccionGypPage() {
         ventaProy: esc.proyeccion.venta[emp] ?? 0,
       };
     },
-    [reglas, metodos, params, gn, diaDelCorte, diasDelMes],
+    [reglas, metodos, paramsMotor, gn, diaDelCorte, diasDelMes],
   );
 
   // Reglas eliminadas (borrado lógico) para el pie con «Restaurar» (CP-31).
@@ -454,6 +471,12 @@ export default function ProyeccionGypPage() {
       // P1 · El mes de trabajo sale de la configuración COMPARTIDA, no del
       // calendario ni de la constante de la semilla. Si la tabla todavía no
       // existe, se conserva el de la semilla y la pantalla sigue funcionando.
+      leerFuenteVenta()
+        .then((f) => {
+          setFuenteVenta(f.fuente);
+          setFuenteVentaDisponible(f.disponible);
+        })
+        .catch(() => setFuenteVentaDisponible(false));
       const guardado = await leerMesDeTrabajo();
       if (guardado) {
         seed.periodo = guardado.periodo;
@@ -833,11 +856,76 @@ export default function ProyeccionGypPage() {
     });
   };
 
+  // «Mis fórmulas» (11-dic-2026): prueba unas piezas en una regla con el motor
+  // completo, sin guardar nada. Devuelve lo que daría en los dos escenarios.
+  const probarPasos = useCallback(
+    (pasos: Paso[], key: string) => {
+      const i = reglas.findIndex((r) => r.key === key);
+      if (i < 0 || !pasos.length) return null;
+      const prueba: Metodo = {
+        id: '__prueba',
+        nombre: 'prueba',
+        op: 'sumar',
+        base: 'ninguna',
+        valor: null,
+        invertir: false,
+        orden: turnoDePasos(pasos),
+        fijo: false,
+        pasos,
+        combinar: 'suma',
+      };
+      const rs = reglas.map((r, j) => (j === i ? { ...r, metodo: '__prueba' } : r));
+      const esc = calcularEscenarios({
+        reglas: rs,
+        metodos: { ...metodos, __prueba: prueba },
+        params: paramsMotor,
+        empresas: EMPRESAS,
+        gn,
+        diaDelCorte,
+        diasDelMes,
+      });
+      return { proy: esc.proyeccion.val[i] ?? 0, caus: esc.causado.val[i] ?? 0 };
+    },
+    [reglas, metodos, paramsMotor, gn, diaDelCorte, diasDelMes],
+  );
+
+  const recargarFormulas = useCallback(() => {
+    cargarFormulasComoMetodos().then(setMetodosFormula).catch(() => undefined);
+  }, []);
+
   // ── Mes de trabajo (CP-33) ──
   // Elegir un mes lo fija para todos y limpia el detalle por cuenta, los repartos
   // y el presupuesto del anterior; los conceptos sin movimiento quedan en cero.
   // La recarga por `data.periodo` (useEffect del presupuesto) y `traer` repoblará
   // el detalle del nuevo mes; aquí se limpia el estado del mes previo.
+  // Venta del Proyectado: SIM o Mayor. Se recalcula al instante (paramsMotor) y
+  // se GUARDA para todos y para la corrida programada. Si la base rechaza el
+  // cambio, se vuelve a la opción anterior y se avisa.
+  const cambiarFuenteVenta = useCallback(
+    async (nueva: FuenteVentaProyectada) => {
+      if (nueva === fuenteVenta) return;
+      if (!fuenteVentaDisponible) {
+        addToast('warning', 'La base todavía no guarda esta opción (falta la migración). Se usa el SIM.');
+        return;
+      }
+      const anterior = fuenteVenta;
+      setFuenteVenta(nueva);
+      const r = await guardarFuenteVenta(nueva);
+      if (!r.ok) {
+        setFuenteVenta(anterior);
+        addToast('error', 'No se pudo guardar la venta proyectada: ' + (r.mensaje ?? 'error'));
+        return;
+      }
+      addToast(
+        'success',
+        nueva === 'sim'
+          ? 'Venta proyectada: SIM. Las reglas se recalcularon con la venta del SIM.'
+          : 'Venta proyectada: Mayor. Las reglas se recalcularon con la fórmula del mayor.',
+      );
+    },
+    [fuenteVenta, fuenteVentaDisponible, addToast],
+  );
+
   const elegirMes = useCallback(
     (nuevoPeriodo: string) => {
       if (nuevoPeriodo === data.periodo) return;
@@ -954,6 +1042,21 @@ export default function ProyeccionGypPage() {
   // `soloCausado` ANEXA el escenario 2 a v_proyeccion_final: la Edge Function
   // reemplaza solo (periodo, escenario = 2) y deja intacto el proyectado.
   const publicar = async (soloCausado = false) => {
+    // Venta Proyectada (SIM o Mayor): otra persona pudo cambiarla desde que se
+    // abrió la pantalla. Se relee antes de publicar; si cambió, se recalcula con
+    // la nueva y se pide revisar, en vez de publicar con la vieja.
+    if (!soloCausado) {
+      const g = await leerFuenteVenta().catch(() => null);
+      if (g && g.disponible && g.fuente !== fuenteVenta) {
+        setFuenteVenta(g.fuente);
+        setFuenteVentaDisponible(true);
+        addToast(
+          'error',
+          `No se publicó: la Venta Proyectada cambió a ${g.fuente === 'mayor' ? 'Mayor' : 'SIM'} en otra sesión. Ya se recalculó; revisa y vuelve a publicar.`,
+        );
+        return;
+      }
+    }
     // P12 · La prueba contable se calcula AQUI, no en la pestaña Resultado.
     //
     // Antes `pruebaMalasCP47` solo se llenaba cuando esa pestaña estaba montada:
@@ -975,7 +1078,7 @@ export default function ProyeccionGypPage() {
     // REALES que se van a publicar.
     try {
       const todas = construirFilasEscenarios(data.periodo, {
-        reglas, metodos, params, empresas: EMPRESAS, gn, diaDelCorte, diasDelMes,
+        reglas, metodos, params: paramsMotor, empresas: EMPRESAS, gn, diaDelCorte, diasDelMes,
       });
       const chk = checklistPublicacion(
         ([1, 2] as const).map((n) => ({
@@ -1009,13 +1112,16 @@ export default function ProyeccionGypPage() {
       addToast('error', `No se publica: ${(e as Error).message}`);
       return;
     }
+    // Venta del SIM: solo AVISA (el proyectado ya usó nuestra fórmula donde faltó).
+    const avisoSim =
+      !soloCausado && ventaSim.avisos.length ? '\n\nAviso de la venta del SIM:\n- ' + ventaSim.avisos.join('\n- ') : '';
     if (
       !window.confirm(
-        soloCausado
+        (soloCausado
           ? '¿Agregar el causado (Proyeccion = 2) a v_proyeccion_final para ' +
-              data.periodo +
-              '? Reemplaza solo el causado anterior del periodo; el proyectado publicado no se toca.'
-          : '¿Publicar la proyección a la base? Reemplaza el resultado del periodo ' + data.periodo + '.',
+            data.periodo +
+            '? Reemplaza solo el causado anterior del periodo; el proyectado publicado no se toca.'
+          : '¿Publicar la proyección a la base? Reemplaza el resultado del periodo ' + data.periodo + '.') + avisoSim,
       )
     )
       return;
@@ -1030,7 +1136,7 @@ export default function ProyeccionGypPage() {
       const todas: FilaResultado[] = construirFilasEscenarios(data.periodo, {
         reglas,
         metodos,
-        params,
+        params: paramsMotor,
         empresas: EMPRESAS,
         gn,
         // C3: sin estos dos, lo PUBLICADO llevaba el causado sin prorratear
@@ -1123,6 +1229,36 @@ export default function ProyeccionGypPage() {
             Mes de trabajo {data.periodo} · {reglas.length} reglas · {metodosList.length} métodos
           </span>
           <div className="flex items-center gap-3">
+            <span
+              title={
+                (ventaSim.elegida === 'mayor'
+                  ? 'Venta proyectada del Mayor (fórmula del aplicativo), elegida en Parámetros.'
+                  : '') +
+                (ventaSim.conSim.length ? 'Venta proyectada del SIM: ' + ventaSim.conSim.join(', ') + '.' : '') +
+                (ventaSim.avisos.length ? '\n' + ventaSim.avisos.join('\n') : '')
+              }
+              className={
+                'rounded-full px-2 py-0.5 text-[11px] font-semibold ' +
+                (ventaSim.elegida === 'mayor'
+                  ? 'bg-sky-50 text-sky-700'
+                  : ventaSim.avisos.length
+                    ? 'bg-amber-50 text-amber-700'
+                    : 'bg-emerald-50 text-emerald-700')
+              }
+            >
+              Venta:{' '}
+              {ventaSim.elegida === 'mayor'
+                ? 'Mayor'
+                : ventaSim.aplicativo.length && !ventaSim.conSim.length && !ventaSim.sinDatoSim.length
+                ? 'aplicativo'
+                : ventaSim.sinDatoSim.length || ventaSim.aplicativo.length
+                  ? 'SIM ' +
+                    ventaSim.conSim.length +
+                    '/' +
+                    (ventaSim.conSim.length + ventaSim.sinDatoSim.length + ventaSim.aplicativo.length) +
+                    (ventaSim.sinDatoSim.length ? ' · ' + ventaSim.sinDatoSim.join(', ') + ' en 0' : '')
+                  : 'SIM'}
+            </span>
             <SelloFrescura fuente={data.fuente} generado={data.generado} corte={data.corte} />
             <button
               onClick={() => traer(true)}
@@ -1188,6 +1324,9 @@ export default function ProyeccionGypPage() {
           onGuardarProgramacion={guardarProg}
           ultimaPublicacion={ultimaPublicacion}
           generado={data.generado}
+          fuenteVenta={fuenteVenta}
+          fuenteVentaDisponible={fuenteVentaDisponible}
+          onCambiarFuenteVenta={cambiarFuenteVenta}
         />
       )}
 
@@ -1241,7 +1380,9 @@ export default function ProyeccionGypPage() {
           diasDelMes={diasDelMes}
           val={val}
           valCausado={causado.val}
-          params={params}
+          // La tabla de salida recalcula las filas que se publican: con la venta
+          // elegida (SIM o Mayor), igual que publicar().
+          params={paramsMotor}
           periodo={data.periodo}
           isAdmin={isAdmin}
           publicando={publicando}
@@ -1283,6 +1424,9 @@ export default function ProyeccionGypPage() {
           ventaPorEmpresa={proyeccion.venta}
           onAviso={addToast}
           onGuardarMetodo={editarMetodo}
+          onProbar={probarPasos}
+          onFormulasCambiaron={recargarFormulas}
+          ventaDelSim={ventaSim.elegida === 'sim' && ventaSim.conSim.length + ventaSim.sinDatoSim.length > 0}
         />
       )}
 

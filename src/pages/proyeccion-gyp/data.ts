@@ -24,8 +24,10 @@ import type {
   EscenarioRegla,
   NivelRegla,
 } from './engine';
-import { PAIS } from './engine';
+import { PAIS, ventaSimDeParametro } from './engine';
+import { FUENTE_VENTA_DEFECTO, fuenteVentaDeConfig, type FuenteVentaProyectada } from './ventaSim';
 import { normalizarCondicion, type CondicionRegla } from './condicion';
+import { metodoDeFila, metodoDeFormula, idMetodoDeFormula as idDeFormula, type FilaMetodo } from './piezas';
 import type { FilaHistoricoCuenta, FilaDimCuenta } from './capas';
 import type { LineaPresupuesto } from './presupuesto';
 import {
@@ -183,10 +185,12 @@ interface RowParametro {
   factor_correccion: number; tasa_local: number | null; corte: string | null;
   /** Cuándo se escribieron estos días/corte. Respalda el sello de frescura. */
   updated_at?: string | null;
+  /** Venta proyectada del SIM (4-dic-2026). Ausente si la columna no existe. */
+  venta_proyectada_sim?: number | string | null;
+  venta_sim_corte?: string | null;
 }
-interface RowMetodo {
-  id: string; nombre: string; operacion: Operacion; base: string; valor: number | null;
-  invertir: boolean; turno: number; de_fabrica: boolean; activo: boolean;
+interface RowMetodo extends FilaMetodo {
+  operacion: Operacion; activo: boolean;
 }
 interface RowRegla {
   periodo: string; empresa: string; concepto: string; grupo_pl: GrupoPL; combinada: string;
@@ -239,6 +243,8 @@ export async function cargarDesdeSupabase(
         trans: row.dias_transcurridos,
         factor: row.factor_correccion,
         tasa: row.tasa_local ?? prev?.tasa ?? 0,
+        ventaSim: ventaSimDeParametro(row),
+        ventaSimCorte: row.venta_sim_corte ?? null,
       };
       if (row.corte) data.corte = row.corte;
     });
@@ -249,17 +255,10 @@ export async function cargarDesdeSupabase(
   const { data: mr } = await supabase.from('proyeccion_metodo').select('*').eq('activo', true);
   if (mr && mr.length) {
     const metodos: Record<string, Metodo> = {};
+    // Con `pasos` (Control lo editó por piezas, 11-dic-2026) el método suma sus
+    // piezas; sin ellos es el de siempre. Mismo helper que la corrida programada.
     (mr as RowMetodo[]).forEach((row) => {
-      metodos[row.id] = {
-        id: row.id,
-        nombre: row.nombre,
-        op: row.operacion,
-        base: row.base as Base,
-        valor: row.valor,
-        invertir: row.invertir,
-        orden: row.turno,
-        fijo: row.de_fabrica,
-      };
+      metodos[row.id] = metodoDeFila(row);
     });
     // Se superponen a los de la semilla: la base puede no traer los métodos
     // nuevos del §D (mediana, último, ratio, presupuesto) y sin ellos las
@@ -1437,7 +1436,7 @@ export async function cargarFormulas(): Promise<FormulaGuardada[]> {
  * esquema.
  */
 export function idMetodoDeFormula(idFormula: number): string {
-  return 'f' + idFormula;
+  return idDeFormula(idFormula);
 }
 
 /**
@@ -1462,23 +1461,11 @@ export async function cargarFormulasComoMetodos(): Promise<Record<string, Metodo
     return {};
   }
   const out: Record<string, Metodo> = {};
+  // El turno sale de las piezas (11-dic-2026): antes iba fijo en el 4, y una
+  // fórmula de Ventas se calculaba DESPUÉS de los % sobre venta que la leen.
   for (const f of formulas) {
-    if (!Array.isArray(f.pasos) || f.pasos.length === 0) continue;
-    const id = idMetodoDeFormula(f.id);
-    out[id] = {
-      id,
-      nombre: f.nombre,
-      // `op`, `base` y `valor` no se usan cuando hay `pasos`; se rellenan con
-      // valores inertes para cumplir el tipo.
-      op: 'sumar',
-      base: 'ninguna',
-      valor: null,
-      invertir: false,
-      orden: 4,
-      fijo: false,
-      pasos: f.pasos,
-      combinar: 'suma',
-    };
+    const m = metodoDeFormula(f);
+    if (m) out[m.id] = m;
   }
   return out;
 }
@@ -1489,22 +1476,29 @@ export async function cargarFormulasComoMetodos(): Promise<Record<string, Metodo
  * `id` para cubrir los métodos de la semilla que aún no están en la base.
  */
 export async function guardarMetodo(m: Metodo): Promise<ResultadoEscritura> {
-  const { error } = await supabase.from('proyeccion_metodo').upsert(
-    {
-      id: m.id,
-      nombre: m.nombre,
-      operacion: m.op,
-      base: m.base,
-      valor: m.valor,
-      invertir: m.invertir,
-      turno: m.orden,
-      de_fabrica: m.fijo,
-      activo: true,
-    },
-    { onConflict: 'id' },
-  );
-  if (error) return { ok: false, motivo: 'error', error };
-  return { ok: true };
+  const fila = {
+    id: m.id,
+    nombre: m.nombre,
+    operacion: m.op,
+    base: m.base,
+    valor: m.valor,
+    invertir: m.invertir,
+    turno: m.orden,
+    de_fabrica: m.fijo,
+    activo: true,
+  };
+  // Las piezas (11-dic-2026) van en `pasos`; null = el método de fábrica.
+  const conPiezas = { ...fila, pasos: m.pasos && m.pasos.length ? m.pasos : null };
+  const { error } = await supabase.from('proyeccion_metodo').upsert(conPiezas, { onConflict: 'id' });
+  if (!error) return { ok: true };
+  // Base sin la migración 20261211205615 (no tiene `pasos`): un método sin
+  // piezas se guarda igual; uno con piezas no, para no perderlas en silencio.
+  if (/pasos/i.test(error.message ?? '') && !(m.pasos && m.pasos.length)) {
+    const r = await supabase.from('proyeccion_metodo').upsert(fila, { onConflict: 'id' });
+    if (!r.error) return { ok: true };
+    return { ok: false, motivo: 'error', error: r.error };
+  }
+  return { ok: false, motivo: 'error', error };
 }
 
 /**
@@ -2009,6 +2003,45 @@ export async function guardarMesDeTrabajo(
   if (error) return { ok: false, motivo: 'error' };
   if (!data || data.length === 0) return { ok: false, motivo: 'conflicto' };
   return { ok: true, rev: (data[0] as { rev: number }).rev };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Venta del Proyectado: SIM o Mayor (11-dic-2026), elección GUARDADA y COMPARTIDA
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Vive en `proyeccion_config.fuente_venta`, junto al mes de trabajo, para que la
+// pantalla y la corrida programada usen siempre la misma. Sin la columna
+// (migración 20261211201641 sin aplicar) se usa el SIM y no se puede cambiar.
+
+export interface FuenteVentaGuardada {
+  fuente: FuenteVentaProyectada;
+  /** false si la base aún no tiene la columna: el selector se muestra bloqueado. */
+  disponible: boolean;
+}
+
+export async function leerFuenteVenta(): Promise<FuenteVentaGuardada> {
+  const { data, error } = await supabase.from('proyeccion_config').select('*').eq('id', 1).maybeSingle();
+  if (error || !data) return { fuente: FUENTE_VENTA_DEFECTO, disponible: false };
+  return { fuente: fuenteVentaDeConfig(data), disponible: 'fuente_venta' in (data as object) };
+}
+
+/**
+ * Guarda la elección para TODO el mundo. No usa el `rev` del mes de trabajo:
+ * son decisiones independientes y la última gana. `.select()` detecta que RLS
+ * haya rechazado la escritura en silencio.
+ */
+export async function guardarFuenteVenta(
+  fuente: FuenteVentaProyectada,
+  quien?: string,
+): Promise<{ ok: boolean; mensaje?: string }> {
+  const { data, error } = await supabase
+    .from('proyeccion_config')
+    .update({ fuente_venta: fuente, actualizado: new Date().toISOString(), actualizado_por: quien ?? (await autorActual()) })
+    .eq('id', 1)
+    .select('fuente_venta');
+  if (error) return { ok: false, mensaje: error.message };
+  if (!data || data.length === 0) return { ok: false, mensaje: 'la base no aceptó el cambio (permisos)' };
+  return { ok: true };
 }
 
 /**

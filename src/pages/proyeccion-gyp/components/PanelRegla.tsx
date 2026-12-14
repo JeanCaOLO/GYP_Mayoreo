@@ -484,10 +484,13 @@ export default function PanelRegla({
       // 'porcentaje' y se distinguen por su base. Por eso van por id.
       if (mm.id === 'm_pct_semineto') return regla.grupo === 'SEMI';
       if (mm.op === 'derivada') return regla.concepto === 'Colocacion';
-      if (mm.op === 'ratio_venta' || mm.id === 'm_pct_venta') {
+      if (mm.op === 'ratio_venta' || mm.op === 'proporcion_venta_mes' || mm.id === 'm_pct_venta') {
         return hayVenta && regla.concepto !== 'Ventas';
       }
       if (mm.op === 'formula_venta') return regla.concepto === 'Ventas';
+      // Una regla de Ventas no puede usar algo que se calcula después de la
+      // venta (circular): fórmulas o métodos por piezas del turno 3 en adelante.
+      if (regla.concepto === 'Ventas' && mm.orden >= 3) return false;
       return true;
     },
     [regla.metodo, regla.grupo, regla.concepto, hayVenta],

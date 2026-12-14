@@ -1,326 +1,121 @@
 /**
- * Pestaña 7 · Mis fórmulas (CP-28, Requirement 19.1–19.4).
+ * Pestaña 7 · Mis fórmulas (CP-28, Requirement 19.1–19.4; piezas 11-dic-2026).
  *
- * Biblioteca de fórmulas propias «por piezas»: cada fórmula es una SUMA DE PIEZAS
- * con signo y % (fold de pasos, CP-18). Se listan con su frase «en palabras» y las
- * reglas que las usan; se puede editar, eliminar y crear («+ Nueva fórmula»). Una
- * fórmula nueva/editada se PRUEBA sobre cualquier regla mostrando su impacto antes
- * de guardar (19.3). Un desplegable guarda las opciones de fábrica y las fórmulas
- * del editor anterior; editar una de fábrica CREA UNA COPIA y conserva la original
- * (19.4). Si se edita desde una regla una fórmula usada por otras, se pregunta si
- * se cambia en todas (19.4).
+ * Dos cosas se arman aquí con PIEZAS (ver ../piezas.ts):
+ *  - las fórmulas propias de la biblioteca (`proyeccion_formula`), que se
+ *    asignan a las reglas como un método más;
+ *  - los MÉTODOS DEL SISTEMA (`proyeccion_metodo`): cada uno se abre con las
+ *    piezas que dan su mismo número (la «Fórmula de venta» = lo registrado +
+ *    ritmo × días sin los de cierre + ritmo × días de cierre × factor) y Control
+ *    lo puede cambiar. Guardarlo recalcula todas las reglas que lo usan, en la
+ *    pantalla, al publicar y en la corrida programada. «Volver a la de fábrica»
+ *    quita las piezas.
  *
- * ── Alcance de persistencia ──
- * El componente es AUTOCONTENIDO y maneja su propio estado. La persistencia real
- * se hace con `crearFormula` / `actualizarFormula` / `eliminarFormula` de data.ts
- * (que escriben en la tabla `proyeccion_formula` con el modelo `Paso[]` / `Causado`
- * del motor v2). Aquí se invocan de forma optimista: el estado local se actualiza
- * de inmediato y la escritura viaja en segundo plano. Si no hay sesión/datos
- * (modo demo), el estado local sigue siendo la fuente de verdad.
+ * La prueba «sobre una regla» corre el motor completo (onProbar, de la página):
+ * muestra lo que daría la regla en el Proyectado y en el Causado.
  *
- * La prueba de impacto (19.3) usa un evaluador local ligero de la suma de piezas
- * contra el contexto de la regla elegida (venta, histórico, presupuesto, otras
- * reglas). No invoca el motor completo para no arrastrar el oráculo de 190 casos.
+ * Persistencia: `crearFormula` / `actualizarFormula` / `eliminarFormula` y
+ * `guardarMetodo` de data.ts, de forma optimista. Sin base (modo demo), el
+ * estado local manda.
  */
 import { useEffect, useMemo, useState } from 'react';
-import type { BaseCapas, Causado, Metodo, OpPaso, Paso, Regla } from '../engine';
+import type { Causado, Metodo, Paso, Regla } from '../engine';
+import { turnoDePasos, TURNO_CORTO } from '../engine';
 import {
   actualizarFormula as persistirActualizar,
   cargarFormulas,
   crearFormula as persistirCrear,
   eliminarFormula as persistirEliminar,
 } from '../data';
+import {
+  CATALOGO_PIEZAS,
+  INFO_PIEZA,
+  TOTALES_PL,
+  erroresDeFormula,
+  formulaEnPalabras,
+  idMetodoDeFormula,
+  metodoConPiezas,
+  metodoDeFabrica,
+  nuevoIdPieza,
+  pasosAPiezas,
+  piezaVacia,
+  piezasAPasos,
+  piezasDeMetodo,
+  type DiasRitmo,
+  type PasoConPieza,
+  type Pieza,
+  type TipoPieza,
+  type TotalPL,
+} from '../piezas';
+import { METODOS_BASE } from '../seed';
 import { fmt } from './formato';
 import { Modal } from '@/components/base/Modal';
 import { ConfirmModal } from '@/components/base/ConfirmModal';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Modelo local de una fórmula propia de la biblioteca
+// Modelo local
 // ─────────────────────────────────────────────────────────────────────────────
-
-/** De qué cuentas lee una pieza (CP-28): este concepto, otros, o un prefijo. */
-type FuenteCuentas = 'este' | 'otros' | 'prefijo';
-
-/** Tipos de pieza de la suma (CP-28). Se traducen a `Paso` del motor v2. */
-type TipoPieza =
-  | 'monto_fijo' // un monto fijo
-  | 'pct_venta' // un % de la venta del mes
-  | 'tipico_cuentas' // lo típico de unas cuentas (promedio histórico)
-  | 'mes_al_cierre' // lo que va del mes llevado al cierre
-  | 'presupuesto' // el presupuesto de unas cuentas
-  | 'pct_reglas'; // un % de lo que calculan otras reglas
-
-/** Una pieza de la suma, con signo y % / monto (CP-28). */
-interface Pieza {
-  id: string;
-  tipo: TipoPieza;
-  /** +1 suma, −1 resta. */
-  signo: 1 | -1;
-  /** % en tanto por uno (0.05 = 5 %) o monto, según el tipo. */
-  valor: number;
-  /** De qué cuentas: este concepto, otros o un prefijo. */
-  fuente: FuenteCuentas;
-  /** Texto del prefijo / otros conceptos (solo informativo en la biblioteca). */
-  referencia: string;
-  /** Meses a mirar para «lo típico» (default 9). */
-  meses: number;
-}
 
 /** Una fórmula de la biblioteca. */
 interface Formula {
-  /** id de `proyeccion_formula` cuando está persistida; local si es nueva. */
+  /** id de `proyeccion_formula` cuando está persistida; negativo si es nueva. */
   id: number;
   rev: number;
   nombre: string;
   piezas: Pieza[];
   causado: Causado;
-  deFabrica: boolean;
-  /** id de la fórmula de fábrica de la que es copia (para comparar, 19.4). */
-  copiaDe?: number;
-  /** claves de las reglas que la usan (para la frase «las reglas que la usan»). */
-  usadaPor: string[];
+}
+
+/** Lo que está abierto en el armador: una fórmula o un método del sistema. */
+type EnEdicion =
+  | { modo: 'formula'; formula: Formula; nueva: boolean }
+  | { modo: 'metodo'; metodo: Metodo; formula: Formula };
+
+export interface ResultadoPrueba {
+  proy: number;
+  caus: number;
 }
 
 export interface PestanaMisFormulasProps {
-  /** Reglas de trabajo, para «probar sobre una regla» (19.3). Opcional. */
+  /** Reglas de trabajo (para «probar sobre una regla» y saber quién usa qué). */
   reglas?: Regla[];
-  /** Métodos efectivos, para traducir «% de lo que calculan otras reglas». */
+  /** Métodos efectivos. */
   metodos?: Record<string, Metodo>;
-  /** Venta proyectada por empresa (del cálculo), para la prueba de impacto. */
+  /** Venta proyectada por empresa (informativa). */
   ventaPorEmpresa?: Record<string, number>;
-  /** Avisos (toast). Opcional; si falta, los mensajes se muestran en línea. */
+  /** Avisos (toast). */
   onAviso?: (tipo: 'success' | 'error' | 'info', texto: string) => void;
-  /** Guarda un método del sistema editado (nombre, valor por defecto, invertir). */
+  /** Guarda un método del sistema editado (piezas, nombre) o vuelto a fábrica. */
   onGuardarMetodo?: (m: Metodo) => void;
+  /** Corre el motor completo con estos pasos en la regla elegida. */
+  onProbar?: (pasos: Paso[], reglaKey: string) => ResultadoPrueba | null;
+  /** Avisa que cambió la biblioteca, para recalcular las reglas que la usan. */
+  onFormulasCambiaron?: () => void;
+  /**
+   * La venta del Proyectado viene del SIM (Parámetros → Venta Proyectada). Una
+   * fórmula en una regla de Ventas solo cuenta con «Mayor» y en el Causado.
+   */
+  ventaDelSim?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Catálogo de plantillas (CP-28: cuatro plantillas de fábrica)
+// Plantillas
 // ─────────────────────────────────────────────────────────────────────────────
 
-let _uid = 0;
-const nuevoId = () => `p${Date.now().toString(36)}${(_uid++).toString(36)}`;
+const pz = (tipo: TipoPieza, extra: Partial<Pieza> = {}): Pieza => ({ ...piezaVacia(tipo), ...extra });
 
-const piezaVacia = (tipo: TipoPieza): Pieza => ({
-  id: nuevoId(),
-  tipo,
-  signo: 1,
-  valor: tipo === 'monto_fijo' ? 0 : tipo.startsWith('pct') ? 0.05 : 1,
-  fuente: 'este',
-  referencia: '',
-  meses: 9,
-});
-
-/** Las cuatro plantillas de fábrica (CP-28). */
-const PLANTILLAS: { clave: string; nombre: string; piezas: () => Pieza[] }[] = [
-  {
-    clave: 'fijo_mas_pct_venta',
-    nombre: 'Monto fijo + % de la venta',
-    piezas: () => [
-      { ...piezaVacia('monto_fijo'), valor: 0 },
-      { ...piezaVacia('pct_venta'), valor: 0.03 },
-    ],
-  },
-  {
-    clave: 'presupuesto_ajustado',
-    nombre: 'Presupuesto ajustado (+5 %)',
-    piezas: () => [
-      { ...piezaVacia('presupuesto'), valor: 1 },
-      { ...piezaVacia('presupuesto'), valor: 0.05 },
-    ],
-  },
-  {
-    clave: 'tipico_mas_extra',
-    nombre: 'Lo típico + un extra',
-    piezas: () => [
-      { ...piezaVacia('tipico_cuentas'), valor: 1, meses: 9 },
-      { ...piezaVacia('monto_fijo'), valor: 0 },
-    ],
-  },
-  {
-    clave: 'pct_otros_gastos',
-    nombre: '% de otros gastos',
-    piezas: () => [{ ...piezaVacia('pct_reglas'), valor: 0.1, fuente: 'otros' }],
-  },
+const PLANTILLAS: { nombre: string; piezas: () => Pieza[] }[] = [
+  { nombre: 'Venta: lo registrado + ritmo, con factor en los días de cierre', piezas: () => piezasDeMetodo(METODOS_BASE.m_venta) ?? [] },
+  { nombre: 'Venta: lo registrado + ritmo de todos los días, sin factor', piezas: () => [pz('mes_registrado', { respaldo: true }), pz('ritmo_dias')] },
+  { nombre: 'Costo que sigue a la venta (margen del mes)', piezas: () => [pz('pct_venta_mes')] },
+  { nombre: 'Monto fijo + % de la venta (gasto)', piezas: () => [pz('monto_fijo'), pz('pct_venta', { valor: 0.03, signo: -1 })] },
+  { nombre: 'Presupuesto ajustado (+5 %)', piezas: () => [pz('presupuesto', { escala: 1.05 })] },
+  { nombre: 'Lo típico + un extra', piezas: () => [pz('tipico_cuentas', { meses: 9 }), pz('monto_fijo')] },
+  { nombre: '% de otro concepto', piezas: () => [pz('pct_reglas', { valor: 0.1 })] },
 ];
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Catálogo de fábrica + «fórmulas del editor anterior» (CP-28: el desplegable)
-// ─────────────────────────────────────────────────────────────────────────────
-
-const FORMULAS_FABRICA: Formula[] = PLANTILLAS.map((pl, i) => ({
-  id: -(i + 1), // ids negativos = de fábrica, no persistidas aún
-  rev: 0,
-  nombre: pl.nombre,
-  piezas: pl.piezas(),
-  causado: 'igual',
-  deFabrica: true,
-  usadaPor: [],
-}));
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Frase «en palabras» (CP-28, Requirement 19.1)
-// ─────────────────────────────────────────────────────────────────────────────
-
-const pctStr = (v: number) => `${(v * 100).toLocaleString('es-VE', { maximumFractionDigits: 2 })} %`;
-
-const fuenteStr = (p: Pieza): string => {
-  if (p.fuente === 'este') return 'de este concepto';
-  if (p.fuente === 'otros') return p.referencia ? `de ${p.referencia}` : 'de otros conceptos';
-  return p.referencia ? `de las cuentas ${p.referencia}` : 'de un prefijo de cuentas';
-};
-
-/** Traduce una pieza a lenguaje natural. */
-function piezaEnPalabras(p: Pieza): string {
-  switch (p.tipo) {
-    case 'monto_fijo':
-      return `un monto fijo de ${fmt(p.valor)}`;
-    case 'pct_venta':
-      return `${pctStr(p.valor)} de la venta del mes`;
-    case 'tipico_cuentas':
-      return `lo típico (${p.meses} meses) ${fuenteStr(p)}`;
-    case 'mes_al_cierre':
-      return `lo que va del mes llevado al cierre ${fuenteStr(p)}`;
-    case 'presupuesto':
-      return p.valor === 1
-        ? `el presupuesto ${fuenteStr(p)}`
-        : `${pctStr(p.valor)} del presupuesto ${fuenteStr(p)}`;
-    case 'pct_reglas':
-      return `${pctStr(p.valor)} de lo que calculan ${fuenteStr(p)}`;
-  }
-}
-
-/** Frase completa «en palabras» de la fórmula (19.1). */
-function formulaEnPalabras(f: Formula): string {
-  if (f.piezas.length === 0) return 'Sin piezas todavía.';
-  return f.piezas
-    .map((p, i) => {
-      const txt = piezaEnPalabras(p);
-      if (i === 0) return p.signo < 0 ? `menos ${txt}` : txt;
-      return `${p.signo < 0 ? 'menos' : 'más'} ${txt}`;
-    })
-    .join(', ');
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Traducción a pasos del motor v2 (para persistir con data.ts)
-// ─────────────────────────────────────────────────────────────────────────────
-
-const OP_DE_PIEZA: Record<TipoPieza, OpPaso> = {
-  monto_fijo: 'valor_fijo',
-  // C9 · Dos piezas estaban mal traducidas:
-  //   pct_venta      -> era 'ratio_venta' (la PROPORCION historica del concepto
-  //                     sobre la venta), que ignora el porcentaje que escribe el
-  //                     usuario. La pieza dice "un % de la venta": es
-  //                     'porcentaje' sobre la base venta.
-  //   tipico_cuentas -> era 'promedio'. "Lo tipico" es la MEDIANA en todo el
-  //                     resto del aplicativo (m_mediana); el promedio es otra
-  //                     opcion distinta y un mes raro lo mueve.
-  pct_venta: 'porcentaje',
-  tipico_cuentas: 'mediana',
-  mes_al_cierre: 'componentes',
-  presupuesto: 'presupuesto',
-  pct_reglas: 'porcentaje',
-};
-
-function baseDePieza(p: Pieza): BaseCapas {
-  if (p.tipo === 'pct_venta') return { origen: 'real', ref: 'venta' };
-  if (p.tipo === 'presupuesto') return { origen: 'presupuesto' };
-  if (p.tipo === 'pct_reglas') return { origen: 'otra_regla' };
-  if (p.fuente === 'prefijo')
-    return { origen: 'real', capas: [{ tipo: 'prefijo_cuenta', valores: [p.referencia] }] };
-  return { origen: 'real', ref: 'ninguna' };
-}
-
-/** Datos de la pieza que viajan junto al `Paso` para poder reabrirla en el editor. */
-type PasoConPieza = Paso & { pieza?: Pick<Pieza, 'tipo' | 'fuente' | 'referencia'> };
-
-/** Convierte las piezas (con signo) en la secuencia de `Paso` del motor v2. */
-function piezasAPasos(piezas: Pieza[]): Paso[] {
-  return piezas.map(
-    (p): PasoConPieza => ({
-      op: OP_DE_PIEZA[p.tipo],
-      base: baseDePieza(p),
-      valor: p.valor,
-      n: p.tipo === 'tipico_cuentas' ? p.meses : null,
-      invertir: p.signo < 0,
-      pieza: { tipo: p.tipo, fuente: p.fuente, referencia: p.referencia },
-    }),
-  );
-}
-
-/** Inversa de `piezasAPasos`: reconstruye las piezas de una fórmula guardada. */
-function pasosAPiezas(pasos: Paso[]): Pieza[] {
-  const tipoDeOp = Object.fromEntries(
-    Object.entries(OP_DE_PIEZA).map(([t, op]) => [op, t as TipoPieza]),
-  ) as Partial<Record<OpPaso, TipoPieza>>;
-  return (pasos as PasoConPieza[]).map((paso) => {
-    const prefijo = paso.base?.capas?.find((c) => c.tipo === 'prefijo_cuenta')?.valores?.[0];
-    return {
-      id: nuevoId(),
-      tipo: paso.pieza?.tipo ?? tipoDeOp[paso.op] ?? 'monto_fijo',
-      signo: paso.invertir ? -1 : 1,
-      valor: paso.valor ?? 0,
-      fuente: paso.pieza?.fuente ?? (prefijo ? 'prefijo' : 'este'),
-      referencia: paso.pieza?.referencia ?? prefijo ?? '',
-      meses: paso.n ?? 9,
-    };
-  });
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Prueba de impacto (CP-28, Requirement 19.3) — evaluador local ligero
-// ─────────────────────────────────────────────────────────────────────────────
-
-/** Promedio de los últimos `n` valores de la serie. */
-function tipico(serie: number[], n: number): number {
-  if (!serie || serie.length === 0) return 0;
-  const corte = serie.slice(-Math.max(1, n));
-  return corte.reduce((a, b) => a + b, 0) / corte.length;
-}
-
-/**
- * Evalúa la suma de piezas contra el contexto de una regla. Es una aproximación
- * de presentación para que la persona vea el orden de magnitud antes de guardar;
- * el motor oficial recalcula al asignar la fórmula a la regla.
- */
-function evaluarImpacto(
-  piezas: Pieza[],
-  regla: Regla | undefined,
-  venta: number,
-  otrasReglasTotal: number,
-): number {
-  const serie = regla?.serie ?? [];
-  const acum = regla?.acum ?? 0;
-  const presupuesto = regla?.presupuesto ?? 0;
-  let total = 0;
-  for (const p of piezas) {
-    let parte = 0;
-    switch (p.tipo) {
-      case 'monto_fijo':
-        parte = p.valor;
-        break;
-      case 'pct_venta':
-        parte = p.valor * venta;
-        break;
-      case 'tipico_cuentas':
-        parte = p.valor * tipico(serie, p.meses);
-        break;
-      case 'mes_al_cierre':
-        // Lo registrado del mes llevado al cierre: aquí el acumulado como proxy.
-        parte = p.valor * acum;
-        break;
-      case 'presupuesto':
-        parte = p.valor * presupuesto;
-        break;
-      case 'pct_reglas':
-        parte = p.valor * otrasReglasTotal;
-        break;
-    }
-    total += p.signo * parte;
-  }
-  return total;
-}
+const conIdsNuevos = (ps: Pieza[]) => ps.map((x) => ({ ...x, id: nuevoIdPieza() }));
+const idTemporal = () => Math.floor(-1e6 - Math.random() * 1e6);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Componente
@@ -329,31 +124,22 @@ function evaluarImpacto(
 export default function PestanaMisFormulas({
   reglas = [],
   metodos = {},
-  ventaPorEmpresa = {},
   onAviso,
   onGuardarMetodo,
+  onProbar,
+  onFormulasCambiaron,
+  ventaDelSim = false,
 }: PestanaMisFormulasProps) {
-  // Biblioteca de fórmulas propias (estado local; fuente de verdad en la UI).
   const [formulas, setFormulas] = useState<Formula[]>([]);
-  // Método del sistema en edición.
-  const [metodoEditando, setMetodoEditando] = useState<Metodo | null>(null);
-  // Catálogo del desplegable: fábrica + propias (CP-28).
-  const [mostrarFabrica, setMostrarFabrica] = useState(false);
-
-  // Editor
-  const [editor, setEditor] = useState<Formula | null>(null);
-  const [editorNueva, setEditorNueva] = useState(false);
-
-  // Confirmaciones
+  const [mostrarPlantillas, setMostrarPlantillas] = useState(false);
+  const [edicion, setEdicion] = useState<EnEdicion | null>(null);
+  const [metodoSimple, setMetodoSimple] = useState<Metodo | null>(null);
   const [aBorrar, setABorrar] = useState<Formula | null>(null);
   const [preguntaTodas, setPreguntaTodas] = useState<Formula | null>(null);
+  const [aRestaurar, setARestaurar] = useState<Metodo | null>(null);
 
-  const aviso = (tipo: 'success' | 'error' | 'info', texto: string) => {
-    if (onAviso) onAviso(tipo, texto);
-  };
+  const aviso = (tipo: 'success' | 'error' | 'info', texto: string) => onAviso?.(tipo, texto);
 
-  // Las fórmulas guardadas en `proyeccion_formula` se cargan al abrir la pestaña
-  // para poder editarlas. Sin base (modo demo) la biblioteca arranca vacía.
   useEffect(() => {
     let vivo = true;
     cargarFormulas()
@@ -364,10 +150,8 @@ export default function PestanaMisFormulas({
             id: g.id,
             rev: g.rev,
             nombre: g.nombre,
-            piezas: pasosAPiezas(g.pasos),
+            piezas: pasosAPiezas(g.pasos as PasoConPieza[]),
             causado: g.causado,
-            deFabrica: false,
-            usadaPor: [],
           })),
         );
       })
@@ -377,136 +161,115 @@ export default function PestanaMisFormulas({
     };
   }, []);
 
-  // Métodos del sistema (los que eligen las reglas), con cuántas reglas los usan.
-  const listaMetodos = useMemo(
-    () =>
-      Object.values(metodos).map((m) => ({
-        metodo: m,
-        usos: reglas.filter((r) => r.metodo === m.id).length,
-      })),
-    [metodos, reglas],
-  );
+  /** Reglas que usan un método (o una fórmula, por su id de método). */
+  const reglasDe = (idMetodo: string) => reglas.filter((r) => r.metodo === idMetodo);
+  const etiquetaRegla = (r: Regla) => `${r.empresa} · ${r.concepto}`;
 
-  // «Las otras reglas» como un total aproximado para la pieza % de reglas.
-  const otrasReglasTotal = useMemo(
-    () => Object.keys(metodos).length * 0, // sin cálculo propio: queda en 0 si no hay engine
-    [metodos],
-  );
+  const conceptos = useMemo(() => [...new Set(reglas.map((r) => r.concepto))].sort(), [reglas]);
 
-  // ── Abrir editores ──
-  const abrirNueva = (piezas?: Pieza[], nombre = 'Nueva fórmula') => {
-    setEditor({
-      id: Math.floor(-1e6 - Math.random() * 1e6),
-      rev: 0,
-      nombre,
-      piezas: piezas ?? [piezaVacia('monto_fijo')],
-      causado: 'igual',
-      deFabrica: false,
-      usadaPor: [],
+  const listaMetodos = useMemo(() => Object.values(metodos).filter((m) => !/^f\d+$/.test(m.id)), [metodos]);
+
+  // ── Abrir el armador ──
+  const abrirNueva = (piezas?: Pieza[], nombre = 'Nueva fórmula') =>
+    setEdicion({
+      modo: 'formula',
+      nueva: true,
+      formula: { id: idTemporal(), rev: 0, nombre, piezas: piezas ?? [piezaVacia('monto_fijo')], causado: 'igual' },
     });
-    setEditorNueva(true);
-  };
 
-  const abrirDesdeFabrica = (f: Formula) => {
-    // Editar una de fábrica CREA UNA COPIA y deja la original (19.4).
-    setEditor({
-      ...f,
-      id: Math.floor(-1e6 - Math.random() * 1e6),
-      rev: 0,
-      nombre: `${f.nombre} (copia)`,
-      piezas: f.piezas.map((p) => ({ ...p, id: nuevoId() })),
-      deFabrica: false,
-      copiaDe: f.id,
-      usadaPor: [],
+  const abrirEditar = (f: Formula) =>
+    setEdicion({ modo: 'formula', nueva: false, formula: { ...f, piezas: f.piezas.map((x) => ({ ...x })) } });
+
+  const abrirMetodo = (m: Metodo) => {
+    const piezas = piezasDeMetodo(m);
+    if (!piezas) {
+      setMetodoSimple({ ...m });
+      return;
+    }
+    setEdicion({
+      modo: 'metodo',
+      metodo: m,
+      formula: { id: idTemporal(), rev: 0, nombre: m.nombre, piezas: conIdsNuevos(piezas), causado: 'igual' },
     });
-    setEditorNueva(true);
   };
 
-  const abrirEditar = (f: Formula) => {
-    setEditor({ ...f, piezas: f.piezas.map((p) => ({ ...p })) });
-    setEditorNueva(false);
-  };
+  const usanEdicion = (e: EnEdicion): Regla[] =>
+    e.modo === 'metodo' ? reglasDe(e.metodo.id) : e.formula.id > 0 ? reglasDe(idMetodoDeFormula(e.formula.id)) : [];
 
   // ── Guardar ──
-  const guardar = async (f: Formula) => {
+  const guardar = async (e: EnEdicion) => {
+    const f = e.formula;
     if (!f.nombre.trim()) {
-      aviso('error', 'Ponle un nombre a la fórmula.');
+      aviso('error', 'Ponle un nombre.');
       return;
     }
-    if (f.piezas.length === 0) {
-      aviso('error', 'Agrega al menos una pieza.');
+    const usan = usanEdicion(e);
+    const errores = erroresDeFormula(f.piezas, usan);
+    if (errores.length) {
+      aviso('error', errores[0]);
       return;
     }
-
-    // Si se edita una fórmula ya usada por otras reglas, preguntar (19.4).
-    if (!editorNueva && f.usadaPor.length > 1) {
+    if (e.modo === 'metodo') {
+      onGuardarMetodo?.(metodoConPiezas({ ...e.metodo, nombre: f.nombre.trim() }, f.piezas));
+      setEdicion(null);
+      return;
+    }
+    if (!e.nueva && usan.length > 1) {
       setPreguntaTodas(f);
       return;
     }
-
-    await confirmarGuardado(f, true);
+    await confirmarGuardado(f, e.nueva);
   };
 
-  const confirmarGuardado = async (f: Formula, enTodas: boolean) => {
-    const cambios = {
-      nombre: f.nombre,
-      pasos: piezasAPasos(f.piezas),
-      // NOTA C9: una formula propia debe SUMAR sus piezas, no encadenarlas, y
-      // el motor ya lo soporta (`MetodoV2.combinar = 'suma'`). No se envia aqui
-      // porque `crearFormula` arma la fila con columnas explicitas y
-      // proyeccion_formula no tiene esa columna. El modo se deriva al convertir
-      // la formula en metodo, cuando esa conversion exista: hoy `formula_id` se
-      // guarda en la regla y NADIE lo lee, asi que las formulas no llegan al
-      // motor. Ver el informe de C9.
-      causado: f.causado,
-      de_fabrica: false,
-    };
-
-    if (editorNueva) {
-      // Estado local inmediato.
-      const local: Formula = { ...f };
+  const confirmarGuardado = async (f: Formula, nueva: boolean) => {
+    const pasos = piezasAPasos(f.piezas);
+    const cambios = { nombre: f.nombre.trim(), pasos, orden: turnoDePasos(pasos), causado: f.causado, de_fabrica: false };
+    if (nueva) {
+      const local: Formula = { ...f, nombre: cambios.nombre };
       setFormulas((prev) => [...prev, local]);
-      // Persistencia optimista.
       try {
         const res = await persistirCrear(cambios);
         if (res.ok && res.id != null) {
-          setFormulas((prev) =>
-            prev.map((x) => (x.id === local.id ? { ...x, id: res.id!, rev: res.rev ?? 0 } : x)),
-          );
-        }
+          setFormulas((prev) => prev.map((x) => (x.id === local.id ? { ...x, id: res.id!, rev: res.rev ?? 0 } : x)));
+          aviso('success', `Fórmula «${cambios.nombre}» creada. Ya la puedes elegir en una regla.`);
+        } else aviso('error', `La fórmula «${cambios.nombre}» quedó solo en pantalla: no se pudo guardar en la base.`);
       } catch {
-        /* modo demo: el estado local es la fuente de verdad */
+        /* modo demo */
       }
-      aviso('success', `Fórmula «${f.nombre}» creada.`);
     } else {
-      setFormulas((prev) => prev.map((x) => (x.id === f.id ? { ...f } : x)));
+      setFormulas((prev) => prev.map((x) => (x.id === f.id ? { ...f, nombre: cambios.nombre } : x)));
       if (f.id > 0) {
         try {
           const res = await persistirActualizar(f.id, f.rev, cambios);
           if (res.ok) {
-            setFormulas((prev) =>
-              prev.map((x) => (x.id === f.id ? { ...x, rev: res.rev ?? x.rev + 1 } : x)),
+            setFormulas((prev) => prev.map((x) => (x.id === f.id ? { ...x, rev: res.rev ?? x.rev + 1 } : x)));
+            const n = reglasDe(idMetodoDeFormula(f.id)).length;
+            aviso(
+              'success',
+              n
+                ? `Fórmula «${cambios.nombre}» actualizada: se recalcularon las ${n} reglas que la usan.`
+                : `Fórmula «${cambios.nombre}» actualizada.`,
             );
           } else if (res.motivo === 'conflicto') {
             aviso('error', 'Alguien guardó esta fórmula antes. Recarga para no pisar su cambio.');
-          }
+          } else aviso('error', 'No se pudo guardar la fórmula en la base.');
         } catch {
           /* modo demo */
         }
       }
-      aviso(
-        'success',
-        enTodas && f.usadaPor.length > 1
-          ? `Fórmula «${f.nombre}» actualizada en las ${f.usadaPor.length} reglas que la usan.`
-          : `Fórmula «${f.nombre}» actualizada.`,
-      );
     }
-    setEditor(null);
+    onFormulasCambiaron?.();
+    setEdicion(null);
     setPreguntaTodas(null);
   };
 
-  // ── Eliminar ──
   const eliminar = async (f: Formula) => {
+    const usan = f.id > 0 ? reglasDe(idMetodoDeFormula(f.id)) : [];
+    if (usan.length) {
+      aviso('error', `No se puede eliminar: la usan ${usan.map(etiquetaRegla).join(', ')}. Cámbiales el método primero.`);
+      setABorrar(null);
+      return;
+    }
     setFormulas((prev) => prev.filter((x) => x.id !== f.id));
     if (f.id > 0) {
       try {
@@ -515,11 +278,16 @@ export default function PestanaMisFormulas({
         /* modo demo */
       }
     }
+    onFormulasCambiaron?.();
     aviso('success', `Fórmula «${f.nombre}» eliminada.`);
     setABorrar(null);
   };
 
-  const hayFormulas = formulas.length > 0;
+  const restaurar = (m: Metodo) => {
+    const ordenFabrica = METODOS_BASE[m.id]?.orden ?? m.orden;
+    onGuardarMetodo?.(metodoDeFabrica(m, ordenFabrica));
+    setARestaurar(null);
+  };
 
   return (
     <section className="space-y-4">
@@ -527,7 +295,8 @@ export default function PestanaMisFormulas({
         <div>
           <h2 className="text-base font-semibold text-slate-900">Mis fórmulas</h2>
           <p className="text-sm text-slate-500">
-            Biblioteca de fórmulas propias por piezas, reutilizables entre reglas.
+            Arma fórmulas sumando piezas. Los métodos del sistema también se editan con piezas: cambiarlos recalcula
+            todas las reglas que los usan, aquí, al publicar y en la corrida programada.
           </p>
         </div>
         <button
@@ -539,163 +308,179 @@ export default function PestanaMisFormulas({
         </button>
       </div>
 
-      {/* Desplegable: opciones de fábrica + fórmulas del editor anterior (CP-28). */}
-      <div className="rounded-lg border border-slate-200 bg-white">
-        <button
-          type="button"
-          onClick={() => setMostrarFabrica((v) => !v)}
-          className="flex w-full items-center justify-between px-4 py-3 text-left"
-        >
-          <span className="text-sm font-medium text-slate-700">
-            Plantillas de fábrica y del editor anterior
-          </span>
-          <i className={`ri-arrow-down-s-line text-lg text-slate-400 ${mostrarFabrica ? 'rotate-180' : ''}`}></i>
-        </button>
-        {mostrarFabrica && (
-          <ul className="divide-y divide-slate-100 border-t border-slate-100">
-            {FORMULAS_FABRICA.map((f) => (
-              <li key={f.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-slate-800">{f.nombre}</p>
-                  <p className="truncate text-xs text-slate-500">{formulaEnPalabras(f)}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => abrirDesdeFabrica(f)}
-                  className="shrink-0 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  title="Editar crea una copia y conserva la original"
-                >
-                  Editar (crea copia)
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-
-      {/* Biblioteca propia (19.1). */}
-      {!hayFormulas ? (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center text-sm text-slate-400">
-          Aún no tienes fórmulas propias. Crea una con «Nueva fórmula» o parte de una plantilla.
-        </div>
-      ) : (
-        <ul className="space-y-3">
-          {formulas.map((f) => (
-            <li key={f.id} className="rounded-lg border border-slate-200 bg-white p-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="truncate text-sm font-semibold text-slate-900">{f.nombre}</h3>
-                    {f.copiaDe != null && (
-                      <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
-                        copia de fábrica
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 text-sm text-slate-600">{formulaEnPalabras(f)}</p>
-                  <p className="mt-1 text-xs text-slate-400">
-                    {f.usadaPor.length === 0
-                      ? 'No la usa ninguna regla todavía.'
-                      : `La usan ${f.usadaPor.length} regla${f.usadaPor.length === 1 ? '' : 's'}: ${f.usadaPor.join(', ')}`}
-                  </p>
-                </div>
-                <div className="flex shrink-0 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => abrirEditar(f)}
-                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    Editar
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setABorrar(f)}
-                    className="rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
-                  >
-                    Eliminar
-                  </button>
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {/* Métodos del sistema: los que eligen las reglas. Editarlos cambia el
-          cálculo de todas las reglas que los usan sin valor propio. */}
+      {/* Métodos del sistema */}
       <div className="rounded-lg border border-slate-200 bg-white">
         <div className="border-b border-slate-100 px-4 py-3">
           <h3 className="text-sm font-semibold text-slate-900">Métodos del sistema</h3>
           <p className="text-xs text-slate-500">
-            Los métodos que eligen las reglas. Editar el valor por defecto recalcula todas las reglas
-            que lo usan sin valor propio.
+            Los que eligen las reglas. «Editar» muestra sus piezas; si cambias una, se recalculan todas las reglas que
+            usan el método.
           </p>
         </div>
         <ul className="divide-y divide-slate-100">
-          {listaMetodos.map(({ metodo: m, usos }) => (
-            <li key={m.id} className="flex items-center justify-between gap-3 px-4 py-3">
-              <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-slate-800">
-                  {m.nombre}
-                  <span className="ml-2 font-mono text-[11px] text-slate-400">{m.id}</span>
-                </p>
-                <p className="truncate text-xs text-slate-500">
-                  {m.op}
-                  {m.base !== 'ninguna' ? ` sobre ${m.base}` : ''}
-                  {m.valor != null ? ` · valor ${valorMetodoStr(m)}` : ''}
-                  {m.invertir ? ' · invertido' : ''} · turno {m.orden} ·{' '}
-                  {usos === 0 ? 'sin reglas' : `${usos} regla${usos === 1 ? '' : 's'}`}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMetodoEditando({ ...m })}
-                disabled={!onGuardarMetodo}
-                className="shrink-0 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-              >
-                Editar
-              </button>
-            </li>
-          ))}
+          {listaMetodos.map((m) => {
+            const usan = reglasDe(m.id);
+            const piezas = piezasDeMetodo(m);
+            const editado = !!(m.pasos && m.pasos.length);
+            return (
+              <li key={m.id} className="flex items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0">
+                  <p className="flex items-center gap-2 text-sm font-medium text-slate-800">
+                    <span className="truncate">{m.nombre}</span>
+                    <span className="font-mono text-[11px] text-slate-400">{m.id}</span>
+                    {editado && (
+                      <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-700">editado</span>
+                    )}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {piezas ? formulaEnPalabras(piezas) : `${m.op}${m.base !== 'ninguna' ? ` sobre ${m.base}` : ''}`}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {TURNO_CORTO[m.orden] ?? `turno ${m.orden}`} ·{' '}
+                    {usan.length === 0 ? 'sin reglas' : `${usan.length} regla${usan.length === 1 ? '' : 's'}`}
+                  </p>
+                </div>
+                <div className="flex shrink-0 gap-1">
+                  {editado && METODOS_BASE[m.id] && (
+                    <button
+                      type="button"
+                      onClick={() => setARestaurar(m)}
+                      disabled={!onGuardarMetodo}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      Volver a la de fábrica
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => abrirMetodo(m)}
+                    disabled={!onGuardarMetodo}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    Editar
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       </div>
 
-      {metodoEditando && (
-        <EditorMetodo
-          metodo={metodoEditando}
-          onChange={setMetodoEditando}
-          onCerrar={() => setMetodoEditando(null)}
+      {/* Biblioteca propia */}
+      <div className="rounded-lg border border-slate-200 bg-white">
+        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Fórmulas propias</h3>
+            <p className="text-xs text-slate-500">Se eligen en una regla como un método más.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMostrarPlantillas((v) => !v)}
+            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Partir de una plantilla
+            <i className={`ri-arrow-down-s-line ml-1 inline-block ${mostrarPlantillas ? 'rotate-180' : ''}`}></i>
+          </button>
+        </div>
+        {mostrarPlantillas && (
+          <ul className="divide-y divide-slate-100 border-b border-slate-100 bg-slate-50/50">
+            {PLANTILLAS.map((pl) => {
+              const piezas = pl.piezas();
+              return (
+                <li key={pl.nombre} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-slate-800">{pl.nombre}</p>
+                    <p className="text-xs text-slate-500">{formulaEnPalabras(piezas)}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => abrirNueva(conIdsNuevos(piezas), pl.nombre)}
+                    className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Usar
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {formulas.length === 0 ? (
+          <div className="px-4 py-8 text-center text-sm text-slate-400">
+            Aún no hay fórmulas propias. Crea una con «Nueva fórmula» o parte de una plantilla.
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {formulas.map((f) => {
+              const usan = f.id > 0 ? reglasDe(idMetodoDeFormula(f.id)) : [];
+              return (
+                <li key={f.id} className="flex items-start justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0">
+                    <h4 className="truncate text-sm font-semibold text-slate-900">{f.nombre}</h4>
+                    <p className="mt-0.5 text-sm text-slate-600">{formulaEnPalabras(f.piezas)}</p>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {usan.length === 0
+                        ? 'No la usa ninguna regla todavía.'
+                        : `La usan ${usan.length} regla${usan.length === 1 ? '' : 's'}: ${usan.map(etiquetaRegla).join(', ')}`}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => abrirEditar(f)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Editar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setABorrar(f)}
+                      className="rounded-lg border border-red-200 px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
+                    >
+                      Eliminar
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {edicion && (
+        <EditorPiezas
+          edicion={edicion}
+          reglas={reglas}
+          conceptos={conceptos}
+          usan={usanEdicion(edicion)}
+          ventaDelSim={ventaDelSim}
+          onProbar={onProbar}
+          onChange={(formula) => setEdicion({ ...edicion, formula })}
+          onGuardar={() => guardar(edicion)}
+          onCerrar={() => setEdicion(null)}
+        />
+      )}
+
+      {metodoSimple && (
+        <EditorMetodoSimple
+          metodo={metodoSimple}
+          onChange={setMetodoSimple}
+          onCerrar={() => setMetodoSimple(null)}
           onGuardar={(m) => {
             if (!m.nombre.trim()) {
               aviso('error', 'Ponle un nombre al método.');
               return;
             }
             onGuardarMetodo?.(m);
-            setMetodoEditando(null);
+            setMetodoSimple(null);
           }}
         />
       )}
 
-      {/* Editor de fórmula (armador por piezas + prueba de impacto). */}
-      {editor && (
-        <EditorFormula
-          formula={editor}
-          esNueva={editorNueva}
-          reglas={reglas}
-          ventaPorEmpresa={ventaPorEmpresa}
-          otrasReglasTotal={otrasReglasTotal}
-          onChange={setEditor}
-          onGuardar={guardar}
-          onCerrar={() => setEditor(null)}
-        />
-      )}
-
-      {/* Confirmar eliminación. */}
       {aBorrar && (
         <ConfirmModal
           isOpen
           title="Eliminar fórmula"
-          message={`¿Eliminar la fórmula «${aBorrar.nombre}»? Esta acción no se puede deshacer aquí.`}
+          message={`¿Eliminar la fórmula «${aBorrar.nombre}»?`}
           confirmText="Eliminar"
           variant="danger"
           onConfirm={() => eliminar(aBorrar)}
@@ -703,116 +488,120 @@ export default function PestanaMisFormulas({
         />
       )}
 
-      {/* Preguntar si el cambio se aplica a todas las reglas que la usan (19.4).
-          Es una elección de tres salidas (todas / solo esta / cancelar), por eso
-          usa el Modal base en vez de ConfirmModal (que solo da confirmar/cerrar). */}
-      {preguntaTodas && (
-        <Modal
+      {aRestaurar && (
+        <ConfirmModal
           isOpen
-          onClose={() => setPreguntaTodas(null)}
+          title="Volver a la de fábrica"
+          message={`«${aRestaurar.nombre}» vuelve a calcularse como venía de fábrica y se recalculan las ${reglasDe(aRestaurar.id).length} reglas que lo usan.`}
+          confirmText="Volver a la de fábrica"
+          onConfirm={() => restaurar(aRestaurar)}
+          onClose={() => setARestaurar(null)}
+        />
+      )}
+
+      {preguntaTodas && (
+        <ConfirmModal
+          isOpen
           title="Cambiar en todas las reglas"
-          size="sm"
-        >
-          <div className="space-y-5">
-            <p className="text-sm text-slate-600">
-              «{preguntaTodas.nombre}» la usan {preguntaTodas.usadaPor.length} reglas. ¿Aplicar el
-              cambio en todas, o dejarlo solo en la regla desde la que editas?
-            </p>
-            <div className="flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={() => confirmarGuardado(preguntaTodas, true)}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
-              >
-                Cambiar en todas
-              </button>
-              <button
-                type="button"
-                onClick={() => confirmarGuardado(preguntaTodas, false)}
-                className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Solo en esta
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreguntaTodas(null)}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-slate-500 hover:bg-slate-50"
-              >
-                Cancelar
-              </button>
-            </div>
-          </div>
-        </Modal>
+          message={`«${preguntaTodas.nombre}» la usan ${reglasDe(idMetodoDeFormula(preguntaTodas.id)).length} reglas: el cambio se aplica a todas. Para cambiar solo una, crea otra fórmula y asígnasela.`}
+          confirmText="Cambiar en todas"
+          onConfirm={() => confirmarGuardado(preguntaTodas, false)}
+          onClose={() => setPreguntaTodas(null)}
+        />
       )}
     </section>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Editor de fórmula — armador por piezas + prueba sobre una regla (19.2, 19.3)
+// Armador por piezas (fórmulas y métodos del sistema)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const TIPOS_PIEZA: { tipo: TipoPieza; etiqueta: string }[] = [
-  { tipo: 'monto_fijo', etiqueta: 'Un monto fijo' },
-  { tipo: 'pct_venta', etiqueta: 'Un % de la venta del mes' },
-  { tipo: 'tipico_cuentas', etiqueta: 'Lo típico de unas cuentas' },
-  { tipo: 'mes_al_cierre', etiqueta: 'Lo que va del mes, al cierre' },
-  { tipo: 'presupuesto', etiqueta: 'El presupuesto de unas cuentas' },
-  { tipo: 'pct_reglas', etiqueta: '% de lo que calculan otras reglas' },
+const GRUPOS_PIEZA = [...new Set(CATALOGO_PIEZAS.map((i) => i.grupo))];
+const DIAS: { v: DiasRitmo; t: string }[] = [
+  { v: 'restantes', t: 'todos los días que faltan' },
+  { v: 'normales', t: 'los que faltan, sin los de cierre' },
+  { v: 'cierre', t: 'solo los días de cierre' },
 ];
+const inputCls = 'rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm';
 
-const esPorcentaje = (t: TipoPieza) =>
-  t === 'pct_venta' || t === 'pct_reglas' || t === 'presupuesto';
-
-interface EditorFormulaProps {
-  formula: Formula;
-  esNueva: boolean;
+interface EditorPiezasProps {
+  edicion: EnEdicion;
   reglas: Regla[];
-  ventaPorEmpresa: Record<string, number>;
-  otrasReglasTotal: number;
+  conceptos: string[];
+  usan: Regla[];
+  ventaDelSim: boolean;
+  onProbar?: (pasos: Paso[], reglaKey: string) => ResultadoPrueba | null;
   onChange: (f: Formula) => void;
-  onGuardar: (f: Formula) => void;
+  onGuardar: () => void;
   onCerrar: () => void;
 }
 
-function EditorFormula({
-  formula,
-  esNueva,
+function EditorPiezas({
+  edicion,
   reglas,
-  ventaPorEmpresa,
-  otrasReglasTotal,
+  conceptos,
+  usan,
+  ventaDelSim,
+  onProbar,
   onChange,
   onGuardar,
   onCerrar,
-}: EditorFormulaProps) {
-  const [reglaPruebaKey, setReglaPruebaKey] = useState<string>(reglas[0]?.key ?? '');
+}: EditorPiezasProps) {
+  const formula = edicion.formula;
+  const metodo = edicion.modo === 'metodo' ? edicion.metodo : null;
+  const [reglaPruebaKey, setReglaPruebaKey] = useState<string>((usan[0] ?? reglas[0])?.key ?? '');
 
-  const reglaPrueba = useMemo(
-    () => reglas.find((r) => r.key === reglaPruebaKey),
-    [reglas, reglaPruebaKey],
+  const pasos = useMemo(() => piezasAPasos(formula.piezas), [formula.piezas]);
+  const turno = formula.piezas.length ? turnoDePasos(pasos) : null;
+  const errores = useMemo(() => erroresDeFormula(formula.piezas, usan), [formula.piezas, usan]);
+  const prueba = useMemo(
+    () => (onProbar && reglaPruebaKey && formula.piezas.length && errores.length === 0 ? onProbar(pasos, reglaPruebaKey) : null),
+    [onProbar, reglaPruebaKey, pasos, formula.piezas.length, errores.length],
   );
-  const venta = reglaPrueba ? (ventaPorEmpresa[reglaPrueba.empresa] ?? 0) : 0;
-  const impacto = useMemo(
-    () => evaluarImpacto(formula.piezas, reglaPrueba, venta, otrasReglasTotal),
-    [formula.piezas, reglaPrueba, venta, otrasReglasTotal],
-  );
+  // Lo que da hoy la regla elegida, si usa el método que se está editando.
+  const hoy = useMemo(() => {
+    if (!onProbar || !reglaPruebaKey || !metodo) return null;
+    const r = reglas.find((x) => x.key === reglaPruebaKey);
+    if (!r || r.metodo !== metodo.id) return null;
+    const original = piezasDeMetodo(metodo);
+    return original ? onProbar(piezasAPasos(original), reglaPruebaKey) : null;
+  }, [onProbar, reglaPruebaKey, reglas, metodo]);
+
+  const reglaPrueba = reglas.find((x) => x.key === reglaPruebaKey);
+  const avisoSim = ventaDelSim && (reglaPrueba?.concepto === 'Ventas' || usan.some((r) => r.concepto === 'Ventas'));
 
   const setPieza = (id: string, cambio: Partial<Pieza>) =>
-    onChange({
-      ...formula,
-      piezas: formula.piezas.map((p) => (p.id === id ? { ...p, ...cambio } : p)),
-    });
+    onChange({ ...formula, piezas: formula.piezas.map((x) => (x.id === id ? { ...x, ...cambio } : x)) });
+  const cambiarTipo = (x: Pieza, tipo: TipoPieza) => setPieza(x.id, { ...piezaVacia(tipo), id: x.id, signo: x.signo });
+  const mover = (i: number, d: -1 | 1) => {
+    const ps = [...formula.piezas];
+    const j = i + d;
+    if (j < 0 || j >= ps.length) return;
+    [ps[i], ps[j]] = [ps[j], ps[i]];
+    onChange({ ...formula, piezas: ps });
+  };
 
-  const agregarPieza = () =>
-    onChange({ ...formula, piezas: [...formula.piezas, piezaVacia('monto_fijo')] });
-
-  const quitarPieza = (id: string) =>
-    onChange({ ...formula, piezas: formula.piezas.filter((p) => p.id !== id) });
+  const titulo = metodo
+    ? `Editar método «${metodo.nombre}»`
+    : edicion.modo === 'formula' && edicion.nueva
+      ? 'Nueva fórmula'
+      : 'Editar fórmula';
 
   return (
-    <Modal isOpen onClose={onCerrar} title={esNueva ? 'Nueva fórmula' : 'Editar fórmula'} size="xl">
+    <Modal isOpen onClose={onCerrar} title={titulo} size="xl">
       <div className="space-y-5">
-        {/* Nombre */}
+        {metodo && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800">
+            Estas piezas dan el mismo número que el método de hoy. Si cambias algo y guardas, se recalculan{' '}
+            <b>
+              {usan.length} regla{usan.length === 1 ? '' : 's'}
+            </b>
+            {usan.length ? ` (${[...new Set(usan.map((r) => r.concepto))].join(', ')})` : ''} en la pantalla, al publicar
+            y en la corrida programada. Siempre puedes volver a la de fábrica.
+          </div>
+        )}
+
         <div>
           <label className="mb-1 block text-xs font-medium text-slate-600">Nombre</label>
           <input
@@ -824,134 +613,67 @@ function EditorFormula({
           />
         </div>
 
-        {/* Piezas (suma con signo y %) */}
         <div>
           <div className="mb-2 flex items-center justify-between">
-            <label className="text-xs font-medium text-slate-600">Piezas de la suma</label>
+            <label className="text-xs font-medium text-slate-600">
+              Piezas (se suman)
+              {turno ? <span className="ml-2 text-slate-400">· se calcula {TURNO_CORTO[turno]}</span> : null}
+            </label>
             <button
               type="button"
-              onClick={agregarPieza}
+              onClick={() => onChange({ ...formula, piezas: [...formula.piezas, piezaVacia('monto_fijo')] })}
               className="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <i className="ri-add-line mr-1"></i>Agregar pieza
             </button>
           </div>
           <div className="space-y-2">
-            {formula.piezas.map((p) => (
-              <div
-                key={p.id}
-                className="grid grid-cols-[auto_1fr_auto] items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2 sm:grid-cols-[auto_1.4fr_1fr_1fr_auto]"
-              >
-                {/* Signo */}
-                <select
-                  value={p.signo}
-                  onChange={(e) => setPieza(p.id, { signo: Number(e.target.value) as 1 | -1 })}
-                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                  aria-label="Signo"
-                >
-                  <option value={1}>+ Suma</option>
-                  <option value={-1}>− Resta</option>
-                </select>
-
-                {/* Tipo de pieza */}
-                <select
-                  value={p.tipo}
-                  onChange={(e) => setPieza(p.id, { tipo: e.target.value as TipoPieza })}
-                  className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                  aria-label="Tipo de pieza"
-                >
-                  {TIPOS_PIEZA.map((t) => (
-                    <option key={t.tipo} value={t.tipo}>
-                      {t.etiqueta}
-                    </option>
-                  ))}
-                </select>
-
-                {/* Valor (% o monto) */}
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    step="any"
-                    value={esPorcentaje(p.tipo) ? p.valor * 100 : p.valor}
-                    onChange={(e) => {
-                      const raw = Number(e.target.value);
-                      setPieza(p.id, { valor: esPorcentaje(p.tipo) ? raw / 100 : raw });
-                    }}
-                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                    aria-label={esPorcentaje(p.tipo) ? 'Porcentaje' : 'Monto'}
-                  />
-                  <span className="text-xs text-slate-400">{esPorcentaje(p.tipo) ? '%' : '$'}</span>
-                </div>
-
-                {/* De qué cuentas */}
-                {p.tipo === 'tipico_cuentas' ||
-                p.tipo === 'mes_al_cierre' ||
-                p.tipo === 'presupuesto' ||
-                p.tipo === 'pct_reglas' ? (
-                  <div className="flex items-center gap-1">
-                    <select
-                      value={p.fuente}
-                      onChange={(e) => setPieza(p.id, { fuente: e.target.value as FuenteCuentas })}
-                      className="rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                      aria-label="De qué cuentas"
-                    >
-                      <option value="este">Este concepto</option>
-                      <option value="otros">Otros conceptos</option>
-                      <option value="prefijo">Prefijo de cuenta</option>
-                    </select>
-                    {(p.fuente === 'otros' || p.fuente === 'prefijo') && (
-                      <input
-                        type="text"
-                        value={p.referencia}
-                        onChange={(e) => setPieza(p.id, { referencia: e.target.value })}
-                        className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm"
-                        placeholder={p.fuente === 'prefijo' ? 'p. ej. 6201' : 'p. ej. Logístico'}
-                        aria-label="Referencia"
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <div />
-                )}
-
-                {/* Quitar */}
-                <button
-                  type="button"
-                  onClick={() => quitarPieza(p.id)}
-                  className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                  aria-label="Quitar pieza"
-                >
-                  <i className="ri-delete-bin-line"></i>
-                </button>
-              </div>
+            {formula.piezas.map((x, i) => (
+              <FilaPieza
+                key={x.id}
+                pieza={x}
+                conceptos={conceptos}
+                primera={i === 0}
+                ultima={i === formula.piezas.length - 1}
+                onCambio={(c) => setPieza(x.id, c)}
+                onTipo={(t) => cambiarTipo(x, t)}
+                onSubir={() => mover(i, -1)}
+                onBajar={() => mover(i, 1)}
+                onQuitar={() => onChange({ ...formula, piezas: formula.piezas.filter((y) => y.id !== x.id) })}
+              />
             ))}
           </div>
-
-          {/* Frase en palabras en vivo */}
           <p className="mt-2 rounded-lg bg-slate-900/5 px-3 py-2 text-sm text-slate-700">
             <span className="font-medium text-slate-500">En palabras: </span>
-            {formulaEnPalabras(formula)}
+            {formulaEnPalabras(formula.piezas)}
           </p>
+          {errores.length > 0 && (
+            <ul className="mt-2 space-y-1 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
+              {errores.map((e) => (
+                <li key={e}>{e}</li>
+              ))}
+            </ul>
+          )}
         </div>
 
-        {/* Causado */}
-        <div>
-          <label className="mb-1 block text-xs font-medium text-slate-600">
-            Cómo se causa durante el mes
-          </label>
-          <select
-            value={formula.causado}
-            onChange={(e) => onChange({ ...formula, causado: e.target.value as Causado })}
-            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          >
-            <option value="igual">Igual (sin prorrateo)</option>
-            <option value="habiles">Por días hábiles</option>
-            <option value="calendario">Por días de calendario</option>
-            <option value="real">Lo realmente registrado</option>
-          </select>
-        </div>
+        {!metodo && (
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-600">
+              Cómo se causa durante el mes (las piezas del mes ya son lo registrado)
+            </label>
+            <select
+              value={formula.causado}
+              onChange={(e) => onChange({ ...formula, causado: e.target.value as Causado })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            >
+              <option value="igual">Igual (sin prorrateo)</option>
+              <option value="habiles">Por días hábiles</option>
+              <option value="calendario">Por días de calendario</option>
+              <option value="real">Lo realmente registrado</option>
+            </select>
+          </div>
+        )}
 
-        {/* Probar sobre una regla (19.3) */}
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
           <div className="mb-2 flex items-center justify-between gap-2">
             <label className="text-xs font-medium text-slate-600">Probar sobre una regla</label>
@@ -967,26 +689,38 @@ function EditorFormula({
                 reglas.map((r) => (
                   <option key={r.key} value={r.key}>
                     {r.empresa} · {r.concepto}
+                    {usan.some((u) => u.key === r.key) ? ' (la usa)' : ''}
                   </option>
                 ))
               )}
             </select>
           </div>
-          {reglaPrueba ? (
-            <div className="flex items-baseline justify-between">
-              <span className="text-sm text-slate-500">Impacto estimado al cierre</span>
-              <span className={`text-lg font-semibold ${impacto < 0 ? 'text-red-600' : 'text-slate-900'}`}>
-                {fmt(impacto)}
-              </span>
+          {avisoSim && (
+            <p className="mb-2 rounded-md bg-emerald-50 px-2 py-1.5 text-xs text-emerald-800">
+              En Parámetros está elegida la <b>venta del SIM</b>: la venta del Proyectado es la del SIM y esta fórmula de
+              venta no la cambia. Se usa al elegir <b>Mayor</b>; el Causado es siempre lo registrado.
+            </p>
+          )}
+          {prueba ? (
+            <div className="grid grid-cols-2 gap-3 text-sm">
+              <div>
+                <p className="text-xs text-slate-500">Proyectado al cierre</p>
+                <p className="text-lg font-semibold text-slate-900">{fmt(prueba.proy)}</p>
+                {hoy && <p className="text-xs text-slate-400">hoy: {fmt(hoy.proy)}</p>}
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Causado al corte</p>
+                <p className="text-lg font-semibold text-slate-900">{fmt(prueba.caus)}</p>
+                {hoy && <p className="text-xs text-slate-400">hoy: {fmt(hoy.caus)}</p>}
+              </div>
             </div>
           ) : (
             <p className="text-sm text-slate-400">
-              Conecta las reglas para ver el impacto antes de guardar.
+              {errores.length ? 'Corrige la fórmula para probarla.' : 'Elige una regla para ver el resultado con el motor completo.'}
             </p>
           )}
         </div>
 
-        {/* Acciones */}
         <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
           <button
             type="button"
@@ -997,10 +731,11 @@ function EditorFormula({
           </button>
           <button
             type="button"
-            onClick={() => onGuardar(formula)}
-            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            onClick={onGuardar}
+            disabled={errores.length > 0}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-40"
           >
-            Guardar fórmula
+            {metodo ? 'Guardar método' : 'Guardar fórmula'}
           </button>
         </div>
       </div>
@@ -1008,30 +743,195 @@ function EditorFormula({
   );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Editor de un método del sistema — nombre, valor por defecto e invertir
-// ─────────────────────────────────────────────────────────────────────────────
-
-/** Operaciones cuyo `valor` es un % en tanto por uno. */
-const esOpPorcentaje = (m: Metodo) => m.op === 'porcentaje';
-/** Operaciones que usan `valor` (el resto sale de la historia o de otras reglas). */
-const usaValor = (m: Metodo) =>
-  ['porcentaje', 'multiplicar', 'sumar', 'restar', 'valor_fijo'].includes(m.op);
-
-function valorMetodoStr(m: Metodo): string {
-  if (m.valor == null) return '—';
-  return esOpPorcentaje(m) ? pctStr(m.valor) : fmt(m.valor, 2);
+interface FilaPiezaProps {
+  pieza: Pieza;
+  conceptos: string[];
+  primera: boolean;
+  ultima: boolean;
+  onCambio: (c: Partial<Pieza>) => void;
+  onTipo: (t: TipoPieza) => void;
+  onSubir: () => void;
+  onBajar: () => void;
+  onQuitar: () => void;
 }
 
-interface EditorMetodoProps {
+function FilaPieza({ pieza: x, conceptos, primera, ultima, onCambio, onTipo, onSubir, onBajar, onQuitar }: FilaPiezaProps) {
+  const info = INFO_PIEZA[x.tipo];
+  const num = (v: string) => (v === '' ? 0 : Number(v));
+  const valorMostrado =
+    info.clase === 'monto' ? x.valor : info.clase === 'pct' ? +(x.valor * 100).toFixed(6) : +(x.escala * 100).toFixed(6);
+  return (
+    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <select
+          value={x.signo}
+          onChange={(e) => onCambio({ signo: Number(e.target.value) as 1 | -1 })}
+          className={inputCls}
+          aria-label="Signo"
+        >
+          <option value={1}>+ Suma</option>
+          <option value={-1}>− Resta</option>
+        </select>
+        <select
+          value={x.tipo}
+          onChange={(e) => onTipo(e.target.value as TipoPieza)}
+          className={`${inputCls} min-w-[16rem] flex-1`}
+          aria-label="Pieza"
+        >
+          {GRUPOS_PIEZA.map((g) => (
+            <optgroup key={g} label={g}>
+              {CATALOGO_PIEZAS.filter((i) => i.grupo === g).map((i) => (
+                <option key={i.tipo} value={i.tipo}>
+                  {i.etiqueta}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+        {info.clase !== 'ninguno' && (
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              step="any"
+              value={valorMostrado}
+              onChange={(e) => {
+                const v = num(e.target.value);
+                if (info.clase === 'monto') onCambio({ valor: v });
+                else if (info.clase === 'pct') onCambio({ valor: v / 100 });
+                else onCambio({ escala: v / 100 });
+              }}
+              className={`${inputCls} w-28`}
+              aria-label={info.clase === 'monto' ? 'Monto' : 'Porcentaje'}
+            />
+            <span className="text-xs text-slate-400">{info.clase === 'monto' ? '$' : '%'}</span>
+          </div>
+        )}
+        <div className="ml-auto flex items-center">
+          <button
+            type="button"
+            onClick={onSubir}
+            disabled={primera}
+            className="rounded p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30"
+            aria-label="Subir"
+          >
+            <i className="ri-arrow-up-line"></i>
+          </button>
+          <button
+            type="button"
+            onClick={onBajar}
+            disabled={ultima}
+            className="rounded p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30"
+            aria-label="Bajar"
+          >
+            <i className="ri-arrow-down-line"></i>
+          </button>
+          <button
+            type="button"
+            onClick={onQuitar}
+            className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+            aria-label="Quitar pieza"
+          >
+            <i className="ri-delete-bin-line"></i>
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 pl-1 text-xs text-slate-600">
+        {x.tipo === 'ritmo_dias' && (
+          <>
+            <label className="flex items-center gap-1">
+              días:
+              <select value={x.dias} onChange={(e) => onCambio({ dias: e.target.value as DiasRitmo })} className={inputCls}>
+                {DIAS.map((d) => (
+                  <option key={d.v} value={d.v}>
+                    {d.t}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {x.dias !== 'restantes' && (
+              <label className="flex items-center gap-1">
+                días de cierre:
+                <input
+                  type="number"
+                  min={0}
+                  value={x.cierre}
+                  onChange={(e) => onCambio({ cierre: num(e.target.value) })}
+                  className={`${inputCls} w-16`}
+                />
+              </label>
+            )}
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={x.conFactor} onChange={(e) => onCambio({ conFactor: e.target.checked })} />×
+              el factor del mes
+            </label>
+          </>
+        )}
+        {x.tipo === 'mes_registrado' && (
+          <label className="flex items-center gap-1">
+            <input type="checkbox" checked={x.respaldo} onChange={(e) => onCambio({ respaldo: e.target.checked })} />
+            sin movimiento en el mes, usar el promedio
+          </label>
+        )}
+        {info.usaMeses && (x.tipo !== 'mes_registrado' || x.respaldo) && (
+          <label className="flex items-center gap-1">
+            meses:
+            <input
+              type="number"
+              min={1}
+              value={x.meses ?? ''}
+              placeholder="los de la regla"
+              onChange={(e) => onCambio({ meses: e.target.value === '' ? null : num(e.target.value) })}
+              className={`${inputCls} w-32`}
+            />
+          </label>
+        )}
+        {x.tipo === 'pct_reglas' && (
+          <label className="flex items-center gap-1">
+            concepto:
+            <select value={x.concepto} onChange={(e) => onCambio({ concepto: e.target.value })} className={inputCls}>
+              <option value="">(elige)</option>
+              {conceptos.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {x.tipo === 'pct_grupo' && (
+          <label className="flex items-center gap-1">
+            de:
+            <select value={x.total} onChange={(e) => onCambio({ total: e.target.value as TotalPL })} className={inputCls}>
+              {(Object.keys(TOTALES_PL) as TotalPL[]).map((t) => (
+                <option key={t} value={t}>
+                  {TOTALES_PL[t]}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <span className="text-slate-400">{info.ayuda}</span>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Métodos que no se expresan con piezas (multiplicar, sumar o restar una base)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const usaValor = (m: Metodo) => ['porcentaje', 'multiplicar', 'sumar', 'restar', 'valor_fijo'].includes(m.op);
+
+interface EditorMetodoSimpleProps {
   metodo: Metodo;
   onChange: (m: Metodo) => void;
   onGuardar: (m: Metodo) => void;
   onCerrar: () => void;
 }
 
-function EditorMetodo({ metodo, onChange, onGuardar, onCerrar }: EditorMetodoProps) {
-  const pct = esOpPorcentaje(metodo);
+function EditorMetodoSimple({ metodo, onChange, onGuardar, onCerrar }: EditorMetodoSimpleProps) {
+  const pct = metodo.op === 'porcentaje';
   return (
     <Modal isOpen onClose={onCerrar} title="Editar método" size="md">
       <div className="space-y-4">
@@ -1048,11 +948,9 @@ function EditorMetodo({ metodo, onChange, onGuardar, onCerrar }: EditorMetodoPro
           Operación <span className="font-mono">{metodo.op}</span>
           {metodo.base !== 'ninguna' ? ` sobre ${metodo.base}` : ''} · turno {metodo.orden}
         </p>
-        {usaValor(metodo) ? (
+        {usaValor(metodo) && (
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">
-              Valor por defecto {pct ? '(%)' : '($)'}
-            </label>
+            <label className="mb-1 block text-xs font-medium text-slate-600">Valor por defecto {pct ? '(%)' : '($)'}</label>
             <input
               type="number"
               step="any"
@@ -1064,17 +962,9 @@ function EditorMetodo({ metodo, onChange, onGuardar, onCerrar }: EditorMetodoPro
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
           </div>
-        ) : (
-          <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">
-            Este método no usa un valor: sale de la historia, la venta u otras reglas.
-          </p>
         )}
         <label className="flex items-center gap-2 text-sm text-slate-700">
-          <input
-            type="checkbox"
-            checked={metodo.invertir}
-            onChange={(e) => onChange({ ...metodo, invertir: e.target.checked })}
-          />
+          <input type="checkbox" checked={metodo.invertir} onChange={(e) => onChange({ ...metodo, invertir: e.target.checked })} />
           Invertir el signo del resultado
         </label>
         <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">

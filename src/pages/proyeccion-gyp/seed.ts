@@ -64,6 +64,9 @@ export const METODOS_BASE: Record<string, Metodo> = {
   m_fijo: { id: 'm_fijo', nombre: 'Monto fijo', op: 'valor_fijo', base: 'ninguna', valor: 0, invertir: false, orden: 2, fijo: true },
   m_pct_venta: { id: 'm_pct_venta', nombre: '% sobre venta', op: 'porcentaje', base: 'venta', valor: 0.01, invertir: true, orden: 3, fijo: true },
   m_ratio_venta: { id: 'm_ratio_venta', nombre: 'Proporción histórica de la venta', op: 'ratio_venta', base: 'venta', valor: null, invertir: false, orden: 3, fijo: true },
+  // 11-dic-2026: lo registrado ÷ la venta registrada del mes × la venta proyectada.
+  // Para Costo de Ventas o Fletes: siguen a la venta elegida (SIM o Mayor) sin mover el margen.
+  m_venta_mes: { id: 'm_venta_mes', nombre: 'Proporción de la venta en el mes', op: 'proporcion_venta_mes', base: 'venta', valor: null, invertir: false, orden: 3, fijo: true },
   m_derivada: { id: 'm_derivada', nombre: 'Derivada (Cargo Fijo)', op: 'derivada', base: 'ninguna', valor: null, invertir: false, orden: 4, fijo: true },
   m_pct_semineto: { id: 'm_pct_semineto', nombre: '% sobre Semi Neto', op: 'porcentaje', base: 'semineto', valor: 0.009, invertir: false, orden: 5, fijo: true },
 };

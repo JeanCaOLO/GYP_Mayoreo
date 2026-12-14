@@ -32,6 +32,20 @@ export interface CentroCosto {
   created_at: string;
 }
 
+/**
+ * Departamento y descripción de un centro de costo PARA una compañía
+ * (tabla `centro_costo_homologacion`). No forma parte de la llave Combinada.
+ */
+export interface HomologacionCC {
+  id: string;
+  centro_costo_id: string;
+  compania_id: string;
+  departamento: string;
+  descripcion: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface Factor {
   id: string;
   tipo: string;

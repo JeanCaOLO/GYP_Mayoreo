@@ -91,7 +91,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { cargarInsumos } from "../_shared/cargarInsumos.ts";
-import { construirFilasEscenarios } from "../_shared/motor.ts";
+import { calcular, construirFilasEscenarios, resumenVentaSim } from "../_shared/motor.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -752,6 +752,9 @@ serve(async (req: Request) => {
     // cifras que la publicación manual (CP-56 #2 / R-27.8). Si el llamador ya envía
     // `filas` calculadas (p. ej. un disparo manual con oráculo), se respetan.
     let filas: FilaSalida[] = Array.isArray(body.filas) ? body.filas : [];
+    // Fuente de la venta proyectada por empresa (4-dic-2026): queda en el
+    // mensaje del paso `calculo` de proyeccion_corrida. Solo informa.
+    let mensajeVenta: string | undefined;
     try {
       if (filas.length === 0) {
         const insumos = await cargarInsumos(db, periodo);
@@ -761,6 +764,21 @@ serve(async (req: Request) => {
           throw new Error("el motor no produjo filas (sin reglas activas para el periodo).");
         }
         log.push(`recálculo server-side ok: ${filas.length} filas de los dos escenarios.`);
+        try {
+          const proy = calcular({ ...insumos, escenario: "PROYECCION" });
+          const rv = resumenVentaSim(
+            proy.fuenteVenta, insumos.params, insumos.empresas, insumos.corte, insumos.fuenteVentaProyectada,
+          );
+          mensajeVenta = rv.elegida === "mayor"
+            ? "venta proyectada: Mayor (elegida en Parámetros) en " + (rv.aplicativo.join(", ") || "ninguna") + "."
+            : "venta proyectada: SIM en " + (rv.conSim.join(", ") || "ninguna") +
+            "; en 0 (SIM vacío) en " + (rv.sinDatoSim.join(", ") || "ninguna") +
+            "; aplicativo en " + (rv.aplicativo.join(", ") || "ninguna") + "." +
+            (rv.avisos.length ? " " + rv.avisos.join(" ") : "");
+          log.push(mensajeVenta);
+        } catch (_e) {
+          // Informativo: un fallo aquí no detiene la corrida.
+        }
       } else {
         log.push(`filas recibidas en el body: ${filas.length} (no se recalcula).`);
       }
@@ -775,7 +793,11 @@ serve(async (req: Request) => {
         200,
       );
     }
-    await cerrarCorrida(db, idCalculo, "ok", { filas: filas.length, corte: corteExtraccion });
+    await cerrarCorrida(db, idCalculo, "ok", {
+      filas: filas.length,
+      corte: corteExtraccion,
+      ...(mensajeVenta ? { mensaje: mensajeVenta } : {}),
+    });
 
     // ── PASO 4: CHECKLIST CP-44 (CP-56 #3 / R-27.5) ──────────────────────────
     // Catálogo para el ítem "Combinada ⊂ dim_cuenta" (si no vino en el body).

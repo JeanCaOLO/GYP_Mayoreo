@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Modal } from '@/components/base/Modal';
-import type { CatalogoItem, Organizacion, Pais, Compania, CentroCosto } from '@/types';
+import type { CatalogoItem, Organizacion, Pais, Compania, CentroCosto, HomologacionCC } from '@/types';
+import { NO_DEFINIDO, etiquetaCentro, llaveHomologacion } from '@/pages/configuracion/homologacion';
 
 interface CatalogoModalProps {
   isOpen: boolean;
@@ -9,9 +10,13 @@ interface CatalogoModalProps {
   paises: Pais[];
   companias: Compania[];
   centrosCostos: CentroCosto[];
+  /** Departamento y descripción por (centro, compañía); vacío si la tabla no existe. */
+  homologacionMap?: Map<string, HomologacionCC>;
   onClose: () => void;
   onSave: (data: Record<string, unknown>) => void;
 }
+
+const SIN_HOMOLOGACION = new Map<string, HomologacionCC>();
 
 const initialForm = {
   linea: '' as string | number,
@@ -36,15 +41,35 @@ const initialForm = {
   centro_costo_id: '',
 };
 
-export function CatalogoModal({ isOpen, item, organizaciones, paises, companias, centrosCostos, onClose, onSave }: CatalogoModalProps) {
+export function CatalogoModal({ isOpen, item, organizaciones, paises, companias, centrosCostos, homologacionMap = SIN_HOMOLOGACION, onClose, onSave }: CatalogoModalProps) {
   const [form, setForm] = useState(initialForm);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const [buscarCentro, setBuscarCentro] = useState('');
+
+  // Centros con su etiqueta para la compañía elegida: "código — descripción ·
+  // departamento". Así se elige por descripción sin tocar el nombre del centro
+  // (que es la llave Combinada). Los homologados para esa compañía van primero.
+  const opcionesCentro = useMemo(() => {
+    const t = buscarCentro.trim().toLowerCase();
+    return centrosCostos
+      .map((c) => {
+        const h = form.compania_id ? homologacionMap.get(llaveHomologacion(c.id, form.compania_id)) : undefined;
+        return { id: c.id, etiqueta: etiquetaCentro(c, h), homologado: !!h && h.departamento !== NO_DEFINIDO };
+      })
+      .filter((o) => !t || o.etiqueta.toLowerCase().includes(t) || o.id === form.centro_costo_id)
+      .sort((a, b) => Number(b.homologado) - Number(a.homologado) || a.etiqueta.localeCompare(b.etiqueta));
+  }, [centrosCostos, homologacionMap, form.compania_id, form.centro_costo_id, buscarCentro]);
+
+  const homologacionElegida = form.centro_costo_id && form.compania_id
+    ? homologacionMap.get(llaveHomologacion(form.centro_costo_id, form.compania_id))
+    : undefined;
 
   useEffect(() => {
     if (isOpen) {
       setErrors({});
       setSaving(false);
+      setBuscarCentro('');
       if (item) {
         setForm({
           linea: item.linea ?? '',
@@ -336,16 +361,32 @@ export function CatalogoModal({ isOpen, item, organizaciones, paises, companias,
 
         <div>
           <label className="block text-sm font-medium text-slate-700 mb-1">Centro de Costo</label>
+          {homologacionMap.size > 0 && (
+            <input
+              type="text"
+              value={buscarCentro}
+              onChange={(e) => setBuscarCentro(e.target.value)}
+              className={`${inputClass('buscar_centro')} mb-1.5`}
+              placeholder={form.compania_id ? 'Buscar por código, descripción o departamento...' : 'Elija primero la compañía para ver las descripciones'}
+            />
+          )}
           <select
             value={form.centro_costo_id}
             onChange={(e) => handleChange('centro_costo_id', e.target.value)}
             className={inputClass('centro_costo_id')}
           >
             <option value="">Seleccionar centro de costo...</option>
-            {centrosCostos.map((c) => (
-              <option key={c.id} value={c.id}>{c.nombre}</option>
+            {opcionesCentro.map((o) => (
+              <option key={o.id} value={o.id}>{o.etiqueta}</option>
             ))}
           </select>
+          {homologacionMap.size > 0 && form.centro_costo_id && form.compania_id && (
+            <p className="text-xs text-slate-500 mt-1">
+              {homologacionElegida
+                ? <>Departamento: <strong className="text-slate-700">{homologacionElegida.departamento}</strong>{homologacionElegida.descripcion ? <> · {homologacionElegida.descripcion}</> : null}</>
+                : <>Sin homologación para esta compañía: se verá como «{NO_DEFINIDO}». Se asigna en Configuración → Ubicación → Homologación.</>}
+            </p>
+          )}
         </div>
 
         <div>

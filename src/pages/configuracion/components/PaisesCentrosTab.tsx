@@ -6,6 +6,7 @@ import { Modal } from '@/components/base/Modal';
 import { ConfirmModal } from '@/components/base/ConfirmModal';
 import { ProgressModal } from '@/components/base/ProgressModal';
 import type { Pais, CentroCosto, Organizacion, Compania } from '@/types';
+import HomologacionCentrosTab from './HomologacionCentrosTab';
 
 interface PaisForm {
   codigo: string;
@@ -38,12 +39,12 @@ const emptyPaisForm: PaisForm = { codigo: '', nombre: '', moneda: '', simbolo_mo
 const emptyCiaForm: CompaniaForm = { pais_id: '', codigo: '', nombre: '' };
 const emptyCentroForm: CentroCostoForm = { pais_id: '', compania_id: '', codigo: '', nombre: '' };
 
-type SubTab = 'organizaciones' | 'paises' | 'companias' | 'centros';
+type SubTab = 'organizaciones' | 'paises' | 'companias' | 'centros' | 'homologacion';
 
 export default function PaisesCentrosTab() {
   const { addToast } = useToast();
   const {
-    organizaciones, paises, companias, centrosCostos: centros,
+    organizaciones, paises, companias, centrosCostos: centros, homologaciones,
     loading, refetch,
     setOrganizaciones, setPaises, setCompanias, setCentrosCostos,
   } = useUbicaciones();
@@ -355,7 +356,11 @@ export default function PaisesCentrosTab() {
 
       for (const row of json) {
         const codigo = String(getVal(row, 'Codigo', 'Código', 'codigo', 'CODIGO', 'CC') || '').trim();
-        const nombre = String(getVal(row, 'Nombre', 'nombre', 'NOMBRE', 'Descripcion', 'Descripción') || '').trim();
+        // Solo "Nombre": NO se acepta "Descripción" como alias. El nombre forma la
+        // llave Combinada (cuenta-nombre-Empresa); un Excel de homologación
+        // importado aquí por error escribiría la descripción como nombre y
+        // rompería el cruce con el mayor. La descripción va en «Homologación».
+        const nombre = String(getVal(row, 'Nombre', 'nombre', 'NOMBRE') || '').trim();
         const paisTerm = String(getVal(row, 'Pais', 'País', 'pais', 'PAIS') || '').trim();
         const ciaTerm = String(getVal(row, 'Compania', 'Compañia', 'Compañía', 'compania', 'COMPANIA', 'Cia') || '').trim();
 
@@ -375,7 +380,7 @@ export default function PaisesCentrosTab() {
       }
 
       if (toInsert.length === 0) {
-        addToast('warning', `Nada para importar. ${skipped} sin código/nombre, ${noPais} con país no encontrado, ${duplicates} duplicados.`);
+        addToast('warning', `Nada para importar. ${skipped} sin código/nombre (las columnas deben llamarse «Codigo» y «Nombre»; la descripción va en la pestaña Homologación), ${noPais} con país no encontrado, ${duplicates} duplicados.`);
         setImportingCentro(null);
         e.target.value = '';
         return;
@@ -424,6 +429,7 @@ export default function PaisesCentrosTab() {
     { id: 'paises', label: 'Países', count: paises.length, icon: 'ri-global-line' },
     { id: 'companias', label: 'Compañías', count: companias.length, icon: 'ri-store-2-line' },
     { id: 'centros', label: 'Centros de Costo', count: centros.length, icon: 'ri-focus-2-line' },
+    { id: 'homologacion', label: 'Homologación', count: homologaciones.length, icon: 'ri-links-line' },
   ];
 
   return (
@@ -642,6 +648,8 @@ export default function PaisesCentrosTab() {
           </div>
         </div>
       )}
+
+      {subTab === 'homologacion' && <HomologacionCentrosTab />}
 
       {/* Info */}
       <div className="rounded-xl bg-amber-50 border border-amber-200 p-4">

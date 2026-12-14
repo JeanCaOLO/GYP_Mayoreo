@@ -3,6 +3,7 @@ import type { Fuente, Programacion, CambiosProgramacion, Corrida } from '../data
 import { fmt } from './formato';
 import { mesSeleccionable } from '../meses';
 import PanelProgramacion from './PanelProgramacion';
+import type { FuenteVentaProyectada } from '../ventaSim';
 
 /**
  * Pestaña 1 · Parámetros y mes de trabajo (CP-33, Requirements 20.1–20.4).
@@ -167,6 +168,12 @@ export interface PestanaParametrosProps {
   ultimaPublicacion?: Corrida | null;
   /** Fecha de generación de la última extracción de Fabric (informativo, CP-56). */
   generado?: string | null;
+  /** Venta del Proyectado elegida: SIM o Mayor (`proyeccion_config.fuente_venta`). */
+  fuenteVenta?: FuenteVentaProyectada;
+  /** false si la base aún no tiene la columna: el selector se ve, pero bloqueado. */
+  fuenteVentaDisponible?: boolean;
+  /** Cambia la venta del Proyectado; recalcula todas las reglas y lo guarda para todos. */
+  onCambiarFuenteVenta?: (f: FuenteVentaProyectada) => void;
 }
 
 export default function PestanaParametros({
@@ -187,6 +194,9 @@ export default function PestanaParametros({
   onGuardarProgramacion,
   ultimaPublicacion,
   generado,
+  fuenteVenta = 'sim',
+  fuenteVentaDisponible = false,
+  onCambiarFuenteVenta,
 }: PestanaParametrosProps) {
   // Una tarjeta por mes disponible. Mientras no llegue la lista real, el único
   // mes es el vigente, con su estado derivado de la frescura de los datos.
@@ -276,6 +286,62 @@ export default function PestanaParametros({
           <p className="text-sm text-slate-500">
             Solo afecta a los métodos con operación <b>Fórmula de venta</b>. Los días los propone el
             calendario de Fabric; el factor de corrección lo fija control y se guarda por mes.
+          </p>
+        </div>
+        {/* Venta del Proyectado: SIM o Mayor (11-dic-2026) */}
+        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-200 bg-white px-4 py-3">
+          <div className="flex items-center gap-3">
+            <span className="text-sm font-semibold text-slate-800">Venta Proyectada</span>
+            <div
+              role="radiogroup"
+              aria-label="Venta Proyectada"
+              className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+            >
+              {(
+                [
+                  { id: 'sim', label: 'SIM' },
+                  { id: 'mayor', label: 'Mayor' },
+                ] as const
+              ).map((o) => (
+                <button
+                  key={o.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={fuenteVenta === o.id}
+                  disabled={!fuenteVentaDisponible || !onCambiarFuenteVenta}
+                  onClick={() => onCambiarFuenteVenta?.(o.id)}
+                  className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed ${
+                    fuenteVenta === o.id
+                      ? o.id === 'sim'
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'bg-sky-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-white disabled:hover:bg-transparent'
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="min-w-[260px] flex-1 text-xs text-slate-500">
+            {fuenteVenta === 'sim' ? (
+              <>
+                La venta del <b>Proyectado</b> es la venta proyectada del <b>SIM</b> (Gold.SIM.ventas).
+              </>
+            ) : (
+              <>
+                La venta del <b>Proyectado</b> sale de la <b>fórmula sobre el Mayor</b> (acumulado, días
+                y factor), como antes del SIM.
+              </>
+            )}{' '}
+            Todo lo que depende de la venta (Merma %, % sobre venta, ratio de venta, Semi Neto) se
+            recalcula sobre ella. El <b>Causado</b> no cambia: usa siempre la venta del Mayor. La
+            elección vale para todos y para la corrida programada.
+            {!fuenteVentaDisponible && (
+              <span className="mt-1 block text-amber-700">
+                La base todavía no guarda esta opción (falta la migración 20261211201641): se usa el SIM.
+              </span>
+            )}
           </p>
         </div>
         <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
@@ -384,8 +450,18 @@ export default function PestanaParametros({
           </table>
         </div>
         <div className="rounded border-l-4 border-amber-400 bg-amber-50 px-3 py-2 text-xs text-slate-600">
-          <b>Venta proyectada =</b> acumulado + (si días restantes − 5 &gt; 0: promedio simple × (días
-          restantes − 5)) + mín(días restantes, 5) × promedio simple × factor.
+          {fuenteVenta === 'sim' ? (
+            <>
+              <b>Venta proyectada =</b> la del SIM para la empresa (si el SIM vino vacío, 0; Prisma, por
+              Colocación). Con <b>Mayor</b>: acumulado + (si días restantes − 5 &gt; 0: promedio simple × (días
+              restantes − 5)) + mín(días restantes, 5) × promedio simple × factor.
+            </>
+          ) : (
+            <>
+              <b>Venta proyectada =</b> acumulado + (si días restantes − 5 &gt; 0: promedio simple × (días
+              restantes − 5)) + mín(días restantes, 5) × promedio simple × factor.
+            </>
+          )}
         </div>
       </div>
 

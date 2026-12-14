@@ -22,22 +22,35 @@ import {
   type Metodo,
   type Parametro,
   normalizarCondicion,
+  ventaSimDeParametro,
+  aplicarFuenteVenta,
+  fuenteVentaDeConfig,
+  type FuenteVentaProyectada,
+  metodoDeFila,
+  metodoDeFormula,
+  idMetodoDeFormula,
+  type FilaMetodo,
+  type FilaFormula,
 } from './motor.ts';
 
 // Filas crudas de las tablas (igual contrato que data.ts).
 interface RowParametro {
   periodo: string; empresa: string; dias_habiles_mes: number; dias_transcurridos: number;
   factor_correccion: number; tasa_local: number | null; corte: string | null;
+  /** Venta proyectada del SIM (4-dic-2026). Ausente si la columna no existe. */
+  venta_proyectada_sim?: number | string | null;
+  venta_sim_corte?: string | null;
 }
-interface RowMetodo {
-  id: string; nombre: string; operacion: string; base: string; valor: number | null;
-  invertir: boolean; turno: number; de_fabrica: boolean; activo: boolean;
+interface RowMetodo extends FilaMetodo {
+  activo: boolean;
 }
 interface RowRegla {
   periodo: string; empresa: string; concepto: string; grupo_pl: string; combinada: string;
   centro_costo: string; cuenta_contable: string; metodo: string; valor: number | null; activa: boolean;
   n?: number | null; nombre?: string | null; detalle?: string | null; causado?: Regla['causado'];
   escenarios?: Regla['escenarios']; nivel?: Regla['nivel']; eliminada?: boolean;
+  /** Fórmula propia asignada a la regla (`proyeccion_formula.id`). */
+  formula_id?: number | null;
   /** Regla condicional (jsonb, 24-nov-2026). Ausente si la columna no existe. */
   condicion?: unknown;
 }
@@ -51,6 +64,8 @@ interface SerieCuenta { a: number; s: (number | null)[]; }
 export interface InsumosLeidos extends InsumosMotor {
   /** Corte más avanzado de la extracción del periodo (para la bitácora). */
   corte: string | null;
+  /** Venta del Proyectado elegida en Parámetros (`proyeccion_config.fuente_venta`). */
+  fuenteVentaProyectada: FuenteVentaProyectada;
 }
 
 /**
@@ -66,7 +81,9 @@ export async function cargarInsumos(
   // ── Parámetros por empresa ──
   const { data: pr, error: eParam } = await db
     .from('proyeccion_parametro')
-    .select('periodo,empresa,dias_habiles_mes,dias_transcurridos,factor_correccion,tasa_local,corte')
+    // '*' a propósito: si la migración de la venta del SIM aún no está aplicada,
+    // las columnas nuevas no vienen y la corrida sigue exactamente como antes.
+    .select('*')
     .eq('periodo', periodo);
   if (eParam) throw new Error('No se pudieron leer los parámetros: ' + eParam.message);
   const params: Record<string, Parametro> = {};
@@ -79,6 +96,8 @@ export async function cargarInsumos(
       trans: row.dias_transcurridos,
       factor: row.factor_correccion,
       tasa: row.tasa_local ?? 0,
+      ventaSim: ventaSimDeParametro(row),
+      ventaSimCorte: row.venta_sim_corte ?? null,
     };
     if (row.corte && (!corte || row.corte > corte)) corte = row.corte;
   }
@@ -86,24 +105,29 @@ export async function cargarInsumos(
     throw new Error(`sin parámetros para ${periodo}: no se publica con datos incompletos.`);
   }
 
-  // ── Métodos (fallback a los de fábrica si la tabla viene vacía) ──
+  // ── Venta del Proyectado: SIM o Mayor (elegida en Parámetros, 11-dic-2026) ──
+  // '*' a propósito: sin la columna fuente_venta (migración sin aplicar) se usa
+  // el SIM, que es lo de hoy. Un error de lectura tampoco detiene la corrida.
+  const { data: cfg } = await db.from('proyeccion_config').select('*').eq('id', 1).maybeSingle();
+  const fuenteVentaProyectada = fuenteVentaDeConfig(cfg);
+  const paramsMotor = aplicarFuenteVenta(params, fuenteVentaProyectada);
+
+  // ── Métodos: los de fábrica + los de la base encima (igual que data.ts) ──
+  // La base puede no traer un método de fábrica nuevo (p. ej. m_venta_mes):
+  // sin él, una regla que lo use saldría en 0 en la corrida y no en la pantalla.
   const metodos: Record<string, Metodo> = {};
+  for (const m of Object.values(METODOS_BASE)) metodos[m.id] = { ...m };
   const { data: mr } = await db.from('proyeccion_metodo').select('*').eq('activo', true);
-  if (mr && mr.length) {
-    for (const row of mr as RowMetodo[]) {
-      metodos[row.id] = {
-        id: row.id,
-        nombre: row.nombre,
-        op: row.operacion as Metodo['op'],
-        base: row.base as Metodo['base'],
-        valor: row.valor,
-        invertir: row.invertir,
-        orden: row.turno,
-        fijo: row.de_fabrica,
-      };
-    }
-  } else {
-    for (const m of Object.values(METODOS_BASE)) metodos[m.id] = { ...m };
+  // Con `pasos` (editado por piezas en «Mis fórmulas») suma sus piezas.
+  for (const row of (mr ?? []) as RowMetodo[]) metodos[row.id] = metodoDeFila(row);
+
+  // ── Fórmulas propias («Mis fórmulas») como métodos f<id> ──
+  // 11-dic-2026: antes la corrida no las leía y una regla con fórmula salía en 0
+  // a las 06:50 aunque la pantalla la mostrara bien. Sin la tabla, sigue.
+  const { data: fr } = await db.from('proyeccion_formula').select('*').eq('de_fabrica', false);
+  for (const row of (fr ?? []) as FilaFormula[]) {
+    const m = metodoDeFormula(row);
+    if (m) metodos[m.id] = m;
   }
 
   // ── Reglas base ──
@@ -182,7 +206,8 @@ export async function cargarInsumos(
       empresa: r.empresa,
       concepto: r.concepto,
       grupo: r.grupo_pl as Regla['grupo'],
-      metodo: r.metodo,
+      // Igual que data.ts: con fórmula asignada, su método ES esa fórmula.
+      metodo: r.formula_id != null ? idMetodoDeFormula(r.formula_id) : r.metodo,
       valor: r.valor,
       n: r.n ?? null,
       nombre: r.nombre ?? null,
@@ -210,5 +235,8 @@ export async function cargarInsumos(
   // publicacion manual y la programada no puedan divergir.
   const { diaDelCorte, diasDelMes } = datosDelCorte(periodo, corte);
 
-  return { reglas, metodos, params, empresas: EMPRESAS, gn, corte, diaDelCorte, diasDelMes };
+  return {
+    reglas, metodos, params: paramsMotor, empresas: EMPRESAS, gn, corte, diaDelCorte, diasDelMes,
+    fuenteVentaProyectada,
+  };
 }

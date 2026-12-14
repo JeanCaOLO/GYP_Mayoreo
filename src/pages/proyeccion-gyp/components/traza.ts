@@ -1,5 +1,6 @@
 import type { Metodo, Parametro, Regla } from '../engine';
 import { formula, prom, mediana, ultimo } from '../engine';
+import { formulaEnPalabras, pasosAPiezas, type PasoConPieza } from '../piezas';
 
 /**
  * CP-35 · «¿Por qué este número?».
@@ -62,13 +63,30 @@ export function trazaRegla(
   resultado: number,
 ): Traza {
   const lineas: LineaTraza[] = [];
-  const op = metodo?.op;
+  // Un método armado por piezas (11-dic-2026) se explica con sus piezas, no con
+  // la operación de fábrica que conserva en `op`.
+  const porPiezas = !!(metodo?.pasos && metodo.pasos.length);
+  const op = porPiezas ? undefined : metodo?.op;
   const n = regla.n ?? 9;
 
   lineas.push({
     etiqueta: 'Método',
-    texto: metodo ? `${metodo.nombre} — ${formula(metodo)}` : regla.metodo,
+    texto: metodo
+      ? `${metodo.nombre} — ${porPiezas ? formulaEnPalabras(pasosAPiezas(metodo.pasos as PasoConPieza[])) : formula(metodo)}`
+      : regla.metodo,
   });
+  if (porPiezas) {
+    lineas.push({ etiqueta: 'Acumulado al corte', valor: regla.acum, decimales: 2 });
+    if (param && escenario === 'PROYECCION') {
+      lineas.push({ etiqueta: 'Días hábiles / transcurridos', texto: `${param.dias} / ${param.trans}` });
+      lineas.push({ etiqueta: 'Factor del mes', valor: param.factor, decimales: 3 });
+    }
+    if (escenario === 'CAUSADO')
+      lineas.push({
+        etiqueta: 'Escenario Causado',
+        texto: 'las piezas del mes son lo registrado al corte (el ritmo, 0); al resto se le aplica el ajuste al causado.',
+      });
+  }
   if (regla.valor != null) lineas.push({ etiqueta: 'Valor de la regla', valor: regla.valor, decimales: 4 });
 
   if (op === 'formula_venta') {
@@ -127,7 +145,7 @@ export function trazaRegla(
     });
 
   // Ajuste al causado (solo en el escenario Causado y si no es venta/derivada).
-  if (escenario === 'CAUSADO' && op !== 'formula_venta' && op !== 'derivada') {
+  if (escenario === 'CAUSADO' && (porPiezas || (op !== 'formula_venta' && op !== 'derivada' && op !== 'proporcion_venta_mes'))) {
     const modo = regla.causado ?? 'igual';
     lineas.push({ etiqueta: 'Ajuste al causado', texto: CAUSADO_LABEL[modo] ?? modo });
   }
